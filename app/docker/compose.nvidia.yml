@@ -1,0 +1,12 @@
+# NVIDIA override: CUDA build of llama.cpp + GPU access.
+# Requires the NVIDIA Container Toolkit inside the WSL distro (Setup installs it).
+services:
+  llama:
+    image: ghcr.io/ggml-org/llama.cpp:server-cuda
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
