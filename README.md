@@ -5,6 +5,8 @@ Chats, files and models never leave the computer: no cloud service, no account, 
 
 > *Quaere verum.* (Latin: "Seek the truth.")
 
+**[⬇ Download Lychnos for Windows](https://github.com/Pereira3/Lychnos/releases/latest)** (see [Install](#install))
+
 **The name:** *lychnos* (λύχνος) is Greek for "lamp". Diogenes of Sinope walked through Athens in broad
 daylight carrying a lamp, "looking for an honest man". Lychnos is that lamp: you bring it your questions, it
 searches for answers, and it does so on your own machine, depending on no one.
@@ -23,10 +25,17 @@ searches for answers, and it does so on your own machine, depending on no one.
 
 ### Install
 
-1. Run **`Lychnos_x.y.z_x64-setup.exe`**. It installs for your user only (about 6 MB).
-2. If Windows shows *"Windows protected your PC"*, click **More info → Run anyway**. This appears because
+1. **Download** the installer from the latest release:
+   **[github.com/Pereira3/Lychnos/releases/latest](https://github.com/Pereira3/Lychnos/releases/latest)**.
+   Under **Assets**, click **`Lychnos_<version>_x64-setup.exe`** (about 3 MB). The other files listed there
+   (`.sig`, `latest.json`, source code) are for automatic updates and developers; you don't need them.
+2. **Run** the downloaded file. It installs for your user only; no administrator rights are needed.
+3. If Windows shows *"Windows protected your PC"*, click **More info → Run anyway**. This appears because
    the app is not code-signed yet.
-3. On the last page, tick **Create desktop shortcut** if you want one. Lychnos is also in the Start Menu.
+4. On the last page, tick **Create desktop shortcut** if you want one. Lychnos is also in the Start Menu.
+
+From then on, new versions install from inside the app (**Settings → Updates**); you don't need to download
+the installer again.
 
 Lychnos uses Microsoft Edge WebView2 to draw its window, which is already part of Windows 11 and up-to-date
 Windows 10; the installer adds it only if it is missing.
