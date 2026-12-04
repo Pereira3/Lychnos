@@ -1,0 +1,19 @@
+{
+  "name": "lychnos",
+  "private": true,
+  "version": "0.1.0",
+  "description": "Lychnos: a private AI assistant that runs entirely on your PC",
+  "license": "MIT",
+  "scripts": {
+    "dev": "tauri dev",
+    "build": "node scripts/build.mjs",
+    "tauri": "tauri"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2"
+  },
+  "dependencies": {
+    "dompurify": "^3",
+    "marked": "^15"
+  }
+}

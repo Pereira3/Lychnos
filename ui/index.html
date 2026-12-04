@@ -1,0 +1,185 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Lychnos</title>
+  <link rel="stylesheet" href="app.css" />
+  <script src="vendor/marked.js"></script>
+  <script src="vendor/purify.min.js"></script>
+</head>
+<body>
+  <!-- First run: choose where data is stored -->
+  <div id="first-run" class="screen hidden">
+    <div class="card welcome">
+      <div class="logo big"></div>
+      <h1>Welcome to Lychnos</h1>
+      <p class="tagline" title="Latin: “Seek the truth”">Quaere verum.</p>
+      <p class="muted">Your private AI assistant.<br>Everything happens on this PC: chats, files and models never leave it.</p>
+      <h3>Where should Lychnos keep its data?</h3>
+      <p class="muted small">Chats, images, uploaded files, models and engines are stored in this folder, each in its own
+        subfolder, so they are easy to find, back up or delete. Models are large (3–20 GB each).</p>
+      <div class="path-row">
+        <code id="fr-path"></code>
+        <button id="fr-change" class="btn">Change…</button>
+      </div>
+      <p class="muted small">Tip: avoid folders synced to OneDrive or other cloud storage, or your private data would be uploaded.</p>
+      <button id="fr-continue" class="btn primary wide">Continue</button>
+    </div>
+  </div>
+
+  <div id="app" class="hidden">
+    <header>
+      <div class="brand"><div class="logo"></div><span>Lychnos</span></div>
+      <nav>
+        <button data-view="chat" class="tab active">Chat</button>
+        <button data-view="setup" class="tab">Setup</button>
+        <button data-view="settings" class="tab">Settings</button>
+      </nav>
+      <div class="status">
+        <span id="status-dot" class="dot"></span>
+        <span id="status-text">…</span>
+        <button id="power" class="btn small">Start</button>
+      </div>
+    </header>
+
+    <main>
+      <!-- Chat -->
+      <section id="view-chat" class="view">
+        <aside class="chat-list">
+          <button id="new-chat" class="btn primary wide">+ New chat</button>
+          <div id="chats"></div>
+        </aside>
+        <div class="chat-main">
+          <div id="messages"></div>
+          <div id="lock" class="lock hidden"></div>
+          <form id="composer">
+            <button id="web-toggle" type="button" class="btn web-toggle" title="Web search is off: the AI only uses what it already knows. Click to let it search the internet.">🌐 Web</button>
+            <textarea id="input" rows="1" placeholder="Ask Lychnos…  (Enter to send, Shift+Enter for a new line)"></textarea>
+            <button id="send" class="btn primary" type="submit">Send</button>
+          </form>
+        </div>
+      </section>
+
+      <!-- Setup -->
+      <section id="view-setup" class="view hidden scroll">
+        <div class="page">
+          <div id="setup-steps" class="steps"></div>
+          <div class="card">
+            <h2>This PC</h2>
+            <div id="hw"></div>
+          </div>
+          <div class="card">
+            <h2>1. AI engine</h2>
+            <p class="muted small">The engine is the program that runs AI models. Different builds use different hardware.</p>
+            <div id="engine-rec"></div>
+            <div id="engines"></div>
+          </div>
+          <div class="card">
+            <h2>2. Model</h2>
+            <p class="muted small">The model is the AI itself. Bigger models are smarter but need more memory and are slower.
+              Only one is loaded at a time.</p>
+            <div id="models"></div>
+            <div class="add-model">
+              <h3>Add another model from Hugging Face</h3>
+              <p class="muted small">Paste the link of a model in GGUF format, for example
+                <code>https://huggingface.co/bartowski/Llama-3.2-3B-Instruct-GGUF</code>.
+                Lychnos lists the available sizes and how well each one fits this PC.</p>
+              <form id="hf-form">
+                <input id="hf-link" type="text" placeholder="https://huggingface.co/owner/model-GGUF" spellcheck="false" autocomplete="off" />
+                <button id="hf-go" class="btn" type="submit">Look up</button>
+              </form>
+              <div id="hf-results"></div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Settings -->
+      <section id="view-settings" class="view hidden scroll">
+        <div class="page">
+          <div class="card">
+            <h2>Data folder</h2>
+            <div class="path-row">
+              <code id="set-root"></code>
+              <button class="btn" data-open="root">Open</button>
+              <button id="set-root-change" class="btn">Change…</button>
+            </div>
+            <p class="muted small">Changing it does not move existing data; the old folder stays where it is.</p>
+          </div>
+          <div class="card">
+            <h2>Your data</h2>
+            <p class="muted small">Everything Lychnos stores, by type. Deleting is permanent.</p>
+            <div id="folders"></div>
+          </div>
+          <div class="card">
+            <h2>Web search</h2>
+            <p class="muted small">When the 🌐 Web button in the chat is on, the AI can search the internet and read pages.
+              Only the search words and the pages it opens leave this PC — never your chats or files. It is off by default,
+              and it can only open public websites (not this PC or your local network).</p>
+            <label class="row">
+              <span>Search provider</span>
+              <select id="search-provider">
+                <option value="duckduckgo">DuckDuckGo (no account needed)</option>
+                <option value="brave">Brave Search (your API key)</option>
+                <option value="searxng">SearXNG (your own server)</option>
+              </select>
+            </label>
+            <label class="row provider-field" data-provider="brave">
+              <span>Brave API key <span class="muted small">(free plan at brave.com/search/api)</span></span>
+              <input id="brave-key" type="password" autocomplete="off" spellcheck="false" />
+            </label>
+            <label class="row provider-field" data-provider="searxng">
+              <span>SearXNG address <span class="muted small">(e.g. http://localhost:8888)</span></span>
+              <input id="searxng-url" type="text" spellcheck="false" />
+            </label>
+            <div class="row"><span id="search-test-result" class="muted small"></span>
+              <span><button id="search-test" class="btn small">Test</button> <button id="search-save" class="btn small primary">Save</button></span></div>
+          </div>
+          <div class="card">
+            <h2>Updates</h2>
+            <div class="row">
+              <span>Lychnos <b id="app-version"></b> <span id="update-status" class="muted small"></span></span>
+              <span><button id="update-check" class="btn small">Check for updates</button>
+                <button id="update-install" class="btn small primary hidden">Update now</button></span>
+            </div>
+            <div id="update-notes" class="muted small hidden"></div>
+            <div id="update-bar"></div>
+            <label class="row">
+              <span>Check for updates when the app starts <span class="muted small">(contacts GitHub; off by default)</span></span>
+              <input id="pref-updates" type="checkbox" />
+            </label>
+            <p class="muted small">Updates are downloaded from the official GitHub releases and their signature is verified
+              before installing. Your chats, models and settings are kept.</p>
+          </div>
+          <div class="card">
+            <h2>Preferences</h2>
+            <label class="row">
+              <span>Context size <span class="muted small">(how much of the conversation the model remembers; more uses more memory)</span></span>
+              <select id="pref-ctx"><option value="0">Auto (recommended)</option></select>
+            </label>
+            <p id="ctx-note" class="muted small"></p>
+            <label class="row">
+              <span>Start the AI automatically when the app opens</span>
+              <input id="pref-auto" type="checkbox" />
+            </label>
+          </div>
+          <div class="card">
+            <h2>Remove Lychnos</h2>
+            <p class="muted small">Deletes everything Lychnos stored on this PC (chats, models, AI engines, settings and logs)
+              and then opens Windows' uninstaller for the program. This cannot be undone.
+              To keep some chats, export them first (⤓ in the chat list).</p>
+            <button id="uninstall-all" class="btn danger">Delete all data and uninstall…</button>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <div id="modal" class="modal hidden"><div class="card"><p id="modal-text"></p>
+    <div class="actions"><button id="modal-cancel" class="btn">Cancel</button><button id="modal-ok" class="btn danger">OK</button></div></div></div>
+  <div id="toast" class="toast hidden"></div>
+
+  <script src="app.js"></script>
+</body>
+</html>

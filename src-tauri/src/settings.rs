@@ -1,0 +1,61 @@
+use std::fs;
+
+use anyhow::Result;
+use serde::{Deserialize, Serialize};
+
+use crate::paths::{write_atomic, Paths};
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Settings {
+    /// Engine build in use, e.g. "llama-vulkan".
+    pub engine: Option<String>,
+    /// Model in use (catalog id).
+    pub model: Option<String>,
+    /// Context window in tokens (how much of the conversation the model can see). 0 = Auto:
+    /// the largest size that fits this PC comfortably (see context.rs).
+    pub ctx_size: u32,
+    /// Start the engine automatically when the app opens (if everything is installed).
+    pub auto_start: bool,
+    /// Let the model search the web and read pages. Off by default for privacy.
+    pub web_search: bool,
+    /// "duckduckgo" (no account), "brave" (API key) or "searxng" (own server).
+    pub search_provider: String,
+    pub brave_api_key: String,
+    pub searxng_url: String,
+    /// Check GitHub for a new version when the app starts. Off by default: the app only goes
+    /// online when the user asks it to.
+    pub check_updates: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            engine: None,
+            model: None,
+            ctx_size: 0,
+            auto_start: true,
+            web_search: false,
+            search_provider: "duckduckgo".into(),
+            brave_api_key: String::new(),
+            searxng_url: String::new(),
+            check_updates: false,
+        }
+    }
+}
+
+impl Settings {
+    pub fn load(paths: &Paths) -> Settings {
+        fs::read_to_string(paths.settings_file())
+            .ok()
+            .and_then(|t| serde_json::from_str(&t).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn save(&self, paths: &Paths) -> Result<()> {
+        write_atomic(
+            &paths.settings_file(),
+            serde_json::to_string_pretty(self)?.as_bytes(),
+        )
+    }
+}

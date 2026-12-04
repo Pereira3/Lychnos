@@ -1,0 +1,70 @@
+# Builds the Windows installer in the cloud and creates a GitHub Release with it.
+#
+# How to release a new version (the version number lives only in package.json):
+#     npm version patch          # 0.1.0 -> 0.1.1   (or: npm version minor -> 0.2.0)
+#     git push --follow-tags     # pushes the commit and the new tag v0.1.1
+# This workflow then builds, signs and uploads a DRAFT release. Check it on GitHub
+# (repository → Releases), then click "Publish". Lychnos users get it through Settings → Updates.
+#
+# To re-run a failed release: GitHub → Actions → Release → "Run workflow" from the TAG (not main):
+# the signing key is only available to version tags (release environment rule).
+#
+# Third-party actions are pinned to exact commits (a moved tag cannot change what runs).
+#
+# One-time setup (GitHub → repository → Settings → Environments → New environment "release"):
+#   - Required reviewers: yourself (each release then waits for your approval before signing).
+#   - Environment secrets:
+#   TAURI_SIGNING_PRIVATE_KEY           contents of %USERPROFILE%\.lychnos\updater.key
+#   TAURI_SIGNING_PRIVATE_KEY_PASSWORD  leave empty unless the key has a password
+
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    # Signing only happens after you approve the run (configure required reviewers for the
+    # "release" environment: repository → Settings → Environments → release).
+    environment: release
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false # the write token is not left in .git/config for dependency scripts
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+
+      # No build cache in this job: everything that ends up in the signed installer is built from scratch.
+
+      - run: npm ci
+
+      - name: Unit tests
+        run: cargo test --lib --locked
+        working-directory: src-tauri
+
+      - uses: tauri-apps/tauri-action@84b9d35b5fc46c1e45415bdb6144030364f7ebc5 # v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        with:
+          # __VERSION__ is replaced with the app version (from package.json).
+          tagName: v__VERSION__
+          releaseName: "Lychnos v__VERSION__"
+          releaseBody: "Download and run the `_x64-setup.exe` file below to install. Existing users can update from Settings → Updates."
+          releaseDraft: true
+          prerelease: false
+          includeUpdaterJson: true

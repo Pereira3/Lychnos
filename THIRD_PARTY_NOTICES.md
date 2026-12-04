@@ -1,0 +1,36 @@
+# Third-party notices
+
+Lychnos is built on open-source software. Thank you to their authors.
+
+## Bundled with the app
+
+| Component | Use | License |
+|---|---|---|
+| [Tauri](https://github.com/tauri-apps/tauri) and its plugins | Desktop app framework | MIT or Apache-2.0 |
+| [scraper](https://github.com/rust-scraper/scraper) / html5ever | Reading web pages (finding hidden content) | ISC / MIT or Apache-2.0 |
+| [jiff](https://github.com/BurntSushi/jiff) | Dates and times | MIT or Unlicense |
+| Other Rust crates listed in `src-tauri/Cargo.lock` (tokio, reqwest, serde, regex, zip, sysinfo, windows, sha2, …) | Backend libraries | Mostly MIT and/or Apache-2.0 |
+| [marked](https://github.com/markedjs/marked) 15 (`ui/vendor/marked.js`) | Renders Markdown in chat answers | MIT |
+| [DOMPurify](https://github.com/cure53/DOMPurify) 3 (`ui/vendor/purify.min.js`) | Sanitizes rendered answers | Apache-2.0 or MPL-2.0 |
+
+The license header of each bundled UI library is kept at the top of its file.
+
+## Ideas and techniques
+
+- The rules for removing hidden web content and invisible Unicode characters before the AI reads a page
+  (`src-tauri/src/untrusted.rs`) are adapted from the sanitizer of
+  [moodle-obsidian-mcp](https://github.com/CarlosAndreFerreira/moodle-obsidian-mcp)
+  (`moodle_mcp/sanitize.py`), MIT License, Copyright (c) 2026 Carlos André Ferreira.
+- Fencing untrusted text with unguessable markers follows the "spotlighting" technique described by
+  Microsoft researchers (Hines et al., 2024, *Defending Against Indirect Prompt Injection Attacks With
+  Spotlighting*).
+
+## Downloaded by the user at runtime (not distributed with Lychnos)
+
+| Component | Source | License |
+|---|---|---|
+| [llama.cpp](https://github.com/ggml-org/llama.cpp) (`llama-server` and its libraries) | Official GitHub releases | MIT |
+| AI models (Qwen3, Gemma 3, gpt-oss, Mistral Small, or any the user adds) | Hugging Face | Each model has its own license, shown in the Setup tab. Notably, Gemma models are under Google's *Gemma Terms of Use*. |
+
+Web search uses the search provider the user selects (DuckDuckGo by default) and is subject to that
+provider's terms.

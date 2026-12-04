@@ -1,0 +1,341 @@
+//! Adding a model from a Hugging Face link: understand the link, list the repository's GGUF
+//! files with their size and how well each fits this PC, and describe the chosen one as a
+//! custom model (downloaded and checked like the built-in ones).
+
+use std::sync::LazyLock;
+
+use anyhow::{bail, Context, Result};
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+
+use crate::engine::Build;
+use crate::hardware::Hardware;
+use crate::models::{self, CatalogModel, Fit, RepoFile};
+use crate::paths::Paths;
+
+const GB: f64 = 1024.0 * 1024.0 * 1024.0;
+/// Room for the context and working buffers on top of the file itself (same rule as the
+/// built-in list); the exact amount is computed from the file once it is downloaded.
+const OVERHEAD_GB: f64 = 1.5;
+
+#[derive(Debug, PartialEq)]
+pub struct Link {
+    pub repo: String,
+    /// A specific file, when the link points at one.
+    pub file: Option<String>,
+    /// From links like `hf.co/owner/repo:Q4_K_M`.
+    pub quant: Option<String>,
+}
+
+/// Accepts `https://huggingface.co/owner/repo`, `…/tree/main`, `…/blob/main/file.gguf`,
+/// `…/resolve/main/file.gguf`, `hf.co/owner/repo:Q4_K_M` and plain `owner/repo`.
+pub fn parse_link(input: &str) -> Result<Link> {
+    let mut s = input.trim().trim_end_matches('/').to_string();
+    for prefix in ["https://", "http://", "www."] {
+        if let Some(rest) = s.strip_prefix(prefix) {
+            s = rest.to_string();
+        }
+    }
+    let s = s.strip_prefix("huggingface.co/").or_else(|| s.strip_prefix("hf.co/")).unwrap_or(&s).to_string();
+    let s = s.split(['?', '#']).next().unwrap_or("");
+    let parts: Vec<&str> = s.split('/').collect();
+    if parts.len() < 2 {
+        bail!("Paste a Hugging Face model link, like https://huggingface.co/owner/model-GGUF");
+    }
+    let (owner, mut name) = (parts[0], parts[1].to_string());
+    let mut quant = None;
+    if let Some((n, q)) = name.clone().split_once(':') {
+        name = n.to_string();
+        quant = Some(q.to_uppercase());
+    }
+    static NAME: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[A-Za-z0-9][A-Za-z0-9._-]*$").unwrap());
+    if !NAME.is_match(owner) || !NAME.is_match(&name) || matches!(owner, "datasets" | "spaces" | "docs" | "models") {
+        bail!("That doesn't look like a Hugging Face model link (expected huggingface.co/owner/model)");
+    }
+    // …/blob/<branch>/<path> or …/resolve/<branch>/<path>
+    let file = match parts.get(2) {
+        Some(&"blob") | Some(&"resolve") if parts.len() > 4 => Some(parts[4..].join("/")),
+        _ => None,
+    }
+    .filter(|f| f.to_lowercase().ends_with(".gguf"));
+    Ok(Link { repo: format!("{owner}/{name}"), file, quant })
+}
+
+/// "Llama-3.2-3B-Instruct-Q4_K_M.gguf" → "Q4_K_M"; "gpt-oss-20b-mxfp4.gguf" → "MXFP4".
+pub fn quant_of(path: &str) -> String {
+    let file = path.rsplit('/').next().unwrap_or(path);
+    let stem = file.strip_suffix(".gguf").or_else(|| file.strip_suffix(".GGUF")).unwrap_or(file);
+    static Q: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)(?:^|[-_.])((?:UD-)?(?:I?Q\d[A-Z0-9_]*|MXFP4[A-Z0-9_]*|BF16|F16|F32|FP16))$").unwrap()
+    });
+    Q.captures(stem).map(|c| c[1].to_uppercase()).unwrap_or_else(|| stem.to_string())
+}
+
+static SPLIT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)-\d{5}-of-\d{5}\.gguf$").unwrap());
+
+/// Old ARM-only formats (Q4_0_4_4, Q4_0_4_8, Q4_0_8_8) that current llama.cpp no longer loads.
+fn unsupported_format(quant: &str) -> bool {
+    static OLD: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^Q4_0_\d_\d$").unwrap());
+    OLD.is_match(quant)
+}
+
+fn slug(s: &str) -> String {
+    let mut out = String::new();
+    for c in s.to_lowercase().chars() {
+        if c.is_ascii_alphanumeric() {
+            out.push(c);
+        } else if !out.ends_with('-') {
+            out.push('-');
+        }
+    }
+    out.trim_matches('-').chars().take(90).collect()
+}
+
+/// Readable and unique: repo + quantization, plus a short fingerprint of the exact file path
+/// (one repository can hold, say, a 7B and a 13B file with the same quantization).
+pub fn custom_id(repo: &str, path: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let h: String = Sha256::digest(format!("{repo}/{path}").as_bytes()).iter().take(3).map(|b| format!("{b:02x}")).collect();
+    format!("hf-{}-{h}", slug(&format!("{repo}-{}", quant_of(path))))
+}
+
+#[derive(Serialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct HfFile {
+    pub path: String,
+    pub quant: String,
+    pub size_bytes: u64,
+    pub need_gb: f64,
+    pub fit: Fit,
+    pub fit_note: String,
+    pub recommended: bool,
+    /// Set when this exact file was already added (its model id).
+    pub added_as: Option<String>,
+    #[serde(skip)]
+    pub sha256: Option<String>,
+}
+
+#[derive(Serialize, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct Lookup {
+    pub repo: String,
+    pub license: Option<String>,
+    pub files: Vec<HfFile>,
+    /// Very large models split into several files are not supported yet.
+    pub split_files_skipped: usize,
+    /// The file the link pointed at, if any.
+    pub preselect: Option<String>,
+    /// Repository version (commit) the listing comes from; files are later downloaded from it.
+    pub revision: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct RepoInfo {
+    #[serde(default)]
+    sha: Option<String>,
+    #[serde(default)]
+    gated: serde_json::Value,
+    #[serde(default, rename = "cardData")]
+    card: Option<serde_json::Value>,
+    #[serde(default)]
+    tags: Vec<String>,
+}
+
+pub async fn lookup(
+    http: &reqwest::Client,
+    input: &str,
+    paths: &Paths,
+    hw: &Hardware,
+    build: Option<&Build>,
+) -> Result<Lookup> {
+    let link = parse_link(input)?;
+    let repo = &link.repo;
+
+    let resp = http
+        .get(format!("https://huggingface.co/api/models/{repo}"))
+        .send()
+        .await
+        .context("cannot reach Hugging Face")?;
+    if !resp.status().is_success() {
+        bail!("Model {repo} was not found on Hugging Face. Check the link (private models are not supported).");
+    }
+    let info: RepoInfo = resp.json().await?;
+    if !matches!(info.gated, serde_json::Value::Bool(false) | serde_json::Value::Null) {
+        bail!(
+            "{repo} requires accepting its license and logging in on Hugging Face, which Lychnos doesn't support. \
+             Look for a GGUF version by another publisher (search \"{} GGUF\").",
+            repo.rsplit('/').next().unwrap_or(repo)
+        );
+    }
+    // Pin the listing (and later the download) to the repository's current version.
+    let pinned = info.sha.clone().filter(|s| s.len() == 40 && s.chars().all(|c| c.is_ascii_hexdigit()));
+    let revision = pinned.clone().unwrap_or_else(|| "main".into());
+    let license = info
+        .card
+        .as_ref()
+        .and_then(|c| c.get("license"))
+        .and_then(|l| l.as_str().map(str::to_string))
+        .or_else(|| info.tags.iter().find_map(|t| t.strip_prefix("license:").map(str::to_string)));
+
+    let files: Vec<RepoFile> = http
+        .get(format!("https://huggingface.co/api/models/{repo}/tree/{revision}?recursive=true"))
+        .send()
+        .await
+        .context("cannot reach Hugging Face")?
+        .error_for_status()
+        .context("could not list the model's files")?
+        .json()
+        .await?;
+
+    let ggufs: Vec<&RepoFile> = files
+        .iter()
+        .filter(|f| f.kind == "file" && f.path.to_lowercase().ends_with(".gguf"))
+        .filter(|f| !f.path.rsplit('/').next().unwrap_or("").to_lowercase().starts_with("mmproj"))
+        .collect();
+    let split_files_skipped = ggufs.iter().filter(|f| SPLIT.is_match(&f.path)).count();
+    let added: Vec<CatalogModel> = models::custom(paths);
+
+    let mut out: Vec<HfFile> = ggufs
+        .into_iter()
+        .filter(|f| !SPLIT.is_match(&f.path) && !unsupported_format(&quant_of(&f.path)))
+        .map(|f| {
+            let size = f.bytes();
+            let need = size as f64 / GB + OVERHEAD_GB;
+            let (fit, fit_note) = models::fit(need, hw, build);
+            HfFile {
+                quant: quant_of(&f.path),
+                added_as: added.iter().find(|m| m.repo == *repo && m.file.as_deref() == Some(&f.path)).map(|m| m.id.clone()),
+                path: f.path.clone(),
+                size_bytes: size,
+                need_gb: (need * 10.0).round() / 10.0,
+                fit,
+                fit_note,
+                recommended: false,
+                sha256: f.sha256(),
+            }
+        })
+        .collect();
+    if out.is_empty() {
+        bail!(if split_files_skipped > 0 {
+            "This model is only available split into several files, which Lychnos doesn't support yet. Try a smaller version of it.".to_string()
+        } else {
+            format!(
+                "{repo} has no GGUF files. Lychnos needs models in GGUF format: search Hugging Face for \"{} GGUF\".",
+                repo.rsplit('/').next().unwrap_or(repo)
+            )
+        });
+    }
+    out.sort_by_key(|f| f.size_bytes);
+
+    // Recommend a good balance of quality and size among the files that fit comfortably.
+    const PREFERRED: [&str; 6] = ["Q4_K_M", "Q4_K_S", "Q5_K_M", "IQ4_XS", "MXFP4", "Q4_0"];
+    let good = |f: &HfFile| f.fit == Fit::Good;
+    let pick = PREFERRED
+        .iter()
+        .find_map(|q| out.iter().position(|f| good(f) && f.quant == *q))
+        .or_else(|| out.iter().rposition(good));
+    if let Some(i) = pick {
+        out[i].recommended = true;
+    }
+
+    let preselect = link
+        .file
+        .filter(|p| out.iter().any(|f| &f.path == p))
+        .or_else(|| link.quant.and_then(|q| out.iter().find(|f| f.quant == q).map(|f| f.path.clone())));
+    Ok(Lookup { repo: repo.clone(), license, files: out, split_files_skipped, preselect, revision: pinned })
+}
+
+/// Describes one file from a lookup as a custom model.
+pub fn to_model(repo: &str, revision: Option<&str>, license: Option<&str>, f: &HfFile) -> CatalogModel {
+    let short = repo.rsplit('/').next().unwrap_or(repo);
+    let short = short.strip_suffix("-GGUF").or_else(|| short.strip_suffix("-gguf")).unwrap_or(short);
+    let gb = f.size_bytes as f64 / GB;
+    CatalogModel {
+        id: custom_id(repo, &f.path),
+        name: format!("{short} · {}", f.quant),
+        repo: repo.to_string(),
+        quant: Some(f.quant.clone()),
+        download_gb: (gb * 10.0).round() / 10.0,
+        need_gb: f.need_gb,
+        gpu_score: 0, // never recommended automatically
+        cpu_score: 0,
+        notes: format!("Added from huggingface.co/{repo}"),
+        license: license.unwrap_or("See the model page").to_string(),
+        file: Some(f.path.clone()),
+        revision: revision.map(str::to_string),
+        sha256: f.sha256.clone(),
+        custom: true,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn understands_links() {
+        let l = parse_link("https://huggingface.co/bartowski/Llama-3.2-3B-Instruct-GGUF").unwrap();
+        assert_eq!((l.repo.as_str(), l.file, l.quant), ("bartowski/Llama-3.2-3B-Instruct-GGUF", None, None));
+
+        let l = parse_link("huggingface.co/bartowski/Llama-3.2-3B-Instruct-GGUF/tree/main/").unwrap();
+        assert_eq!(l.repo, "bartowski/Llama-3.2-3B-Instruct-GGUF");
+
+        let l = parse_link("https://huggingface.co/unsloth/Qwen3-8B-GGUF/blob/main/Qwen3-8B-Q4_K_M.gguf?download=true").unwrap();
+        assert_eq!(l.file.as_deref(), Some("Qwen3-8B-Q4_K_M.gguf"));
+
+        let l = parse_link("https://huggingface.co/unsloth/Qwen3-8B-GGUF/resolve/main/sub/dir/x-Q8_0.gguf").unwrap();
+        assert_eq!(l.file.as_deref(), Some("sub/dir/x-Q8_0.gguf"));
+
+        let l = parse_link("hf.co/unsloth/Qwen3-8B-GGUF:q4_k_m").unwrap();
+        assert_eq!((l.repo.as_str(), l.quant.as_deref()), ("unsloth/Qwen3-8B-GGUF", Some("Q4_K_M")));
+
+        assert_eq!(parse_link("unsloth/Qwen3-8B-GGUF").unwrap().repo, "unsloth/Qwen3-8B-GGUF");
+        for bad in ["", "hello", "https://example.com", "https://huggingface.co/datasets/x", "a/b c"] {
+            assert!(parse_link(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn reads_quantization_from_file_names() {
+        assert_eq!(quant_of("Llama-3.2-3B-Instruct-Q4_K_M.gguf"), "Q4_K_M");
+        assert_eq!(quant_of("gpt-oss-20b-mxfp4.gguf"), "MXFP4");
+        assert_eq!(quant_of("model.Q8_0.gguf"), "Q8_0");
+        assert_eq!(quant_of("Qwen3-30B-A3B-UD-Q4_K_XL.gguf"), "UD-Q4_K_XL");
+        assert_eq!(quant_of("folder/Llama-IQ4_XS.gguf"), "IQ4_XS");
+        assert_eq!(quant_of("phi-3-mini-f16.gguf"), "F16");
+        assert_eq!(quant_of("weird-name.gguf"), "weird-name");
+        assert!(unsupported_format(&quant_of("Llama-Q4_0_4_8.gguf")));
+        assert!(!unsupported_format(&quant_of("Llama-Q4_0.gguf")));
+    }
+
+    #[test]
+    fn ids_are_safe_and_stable() {
+        let id = custom_id("bartowski/Llama-3.2-3B-Instruct-GGUF", "Llama-3.2-3B-Instruct-Q4_K_M.gguf");
+        assert!(id.starts_with("hf-bartowski-llama-3-2-3b-instruct-gguf-q4-k-m-"), "{id}");
+        assert_eq!(id, custom_id("bartowski/Llama-3.2-3B-Instruct-GGUF", "Llama-3.2-3B-Instruct-Q4_K_M.gguf"));
+        assert!(crate::models::valid_id(&id));
+        // same quantization, different files: different ids
+        assert_ne!(custom_id("o/r", "7B/model-Q4_K_M.gguf"), custom_id("o/r", "13B/model-Q4_K_M.gguf"));
+    }
+
+    /// Uses the internet: `cargo test --lib -- --ignored live_lookup --nocapture`
+    #[tokio::test]
+    #[ignore]
+    async fn live_lookup() {
+        let http = reqwest::Client::builder().user_agent("Lychnos-test").build().unwrap();
+        let paths = Paths::new(std::env::temp_dir().join("lychnos-hf-test"));
+        let hw = crate::hardware::detect();
+        let build = crate::engine::find("llama-vulkan");
+        let l = lookup(&http, "https://huggingface.co/bartowski/Llama-3.2-3B-Instruct-GGUF", &paths, &hw, build).await.unwrap();
+        println!("{} license={:?} split_skipped={}", l.repo, l.license, l.split_files_skipped);
+        for f in &l.files {
+            println!("  {:<10} {:>6.2} GB {:?}{}", f.quant, f.size_bytes as f64 / GB, f.fit, if f.recommended { "  <- recommended" } else { "" });
+        }
+        assert!(l.files.iter().any(|f| f.recommended));
+        assert!(l.files.iter().all(|f| f.sha256.is_some()));
+        let gated = lookup(&http, "meta-llama/Llama-3.2-3B-Instruct", &paths, &hw, build).await.unwrap_err();
+        println!("gated: {gated}");
+        let missing = lookup(&http, "nobody/does-not-exist-xyz", &paths, &hw, build).await.unwrap_err();
+        println!("missing: {missing}");
+    }
+}
