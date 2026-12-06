@@ -174,6 +174,20 @@ pub fn recommend_editing(hw: &Hardware, build: Option<&Build>) -> Option<String>
 /// too much, the smaller size is judged (Lychnos makes smaller images when memory is short). On the
 /// processor alone images take minutes, so that is never better than "high".
 pub fn fit_for(m: &ImageModel, hw: &Hardware, build: Option<&Build>) -> (Fit, String) {
+    let (f, note) = demand(m, hw, build);
+    // The rating must agree with the memory check made before each image (`plan`): a model that would
+    // be refused even with the PC's memory as free as it usually gets is too big, whatever the rules
+    // above say.
+    if f != Fit::TooBig && plan(m, hw, build, hw.ram_gb * USUALLY_FREE, "square").is_err() {
+        return (Fit::TooBig, "Too big for this PC's memory".into());
+    }
+    (f, note)
+}
+
+/// The share of a PC's memory that is free when little else is running (Windows keeps the rest).
+const USUALLY_FREE: f64 = 0.75;
+
+fn demand(m: &ImageModel, hw: &Hardware, build: Option<&Build>) -> (Fit, String) {
     if uses_gpu(hw, build) {
         // Split between a graphics card and normal memory, the engine also keeps all of the model's
         // files in normal memory (see `plan`): they must fit there comfortably too.
@@ -193,14 +207,22 @@ pub fn fit_for(m: &ImageModel, hw: &Hardware, build: Option<&Build>) -> (Fit, St
         if full.0.comfortable() {
             return full;
         }
+        // A PC that only makes the smaller size comfortably is never "low demand" for this model (so
+        // a PC with more memory, which makes the full size, is never rated worse).
         let small = judge(m.need_gb[1]);
-        if small.0 < full.0 {
-            return (small.0, format!("{} (at a smaller image size)", small.1));
+        let rated = small.0.max(Fit::Medium);
+        if rated < full.0 {
+            let note = if rated > small.0 {
+                "Makes smaller images comfortably; the full size takes much of this PC's memory".to_string()
+            } else {
+                format!("{} (at a smaller image size)", small.1)
+            };
+            return (rated, note);
         }
         return full;
     }
-    // On the processor everything is in normal memory, next to Windows and other programs (`plan`
-    // keeps a reserve): more than half of the PC's memory would be refused every time.
+    // On the processor everything is in normal memory, next to Windows and other programs: a model
+    // whose small size needs more than half of the PC's memory would be refused most of the time.
     let (f, note) = fit(m.need_gb[1], hw, build, true);
     if f == Fit::TooBig || m.need_gb[1] > hw.ram_gb * 0.5 {
         return (Fit::TooBig, if f == Fit::TooBig { note } else { "Too big for this PC's memory".into() });
@@ -631,6 +653,56 @@ mod tests {
         assert!(refused.contains("its files"), "{refused}");
     }
 
+    /// Ratings and the memory check before each image must agree, on many PCs: whatever is not rated
+    /// "too big" can be made with the memory a PC usually has free, and more memory never rates worse.
+    #[test]
+    fn image_ratings_agree_with_the_memory_check() {
+        use crate::hardware::{Gpu, Vendor};
+        let pc = |ram: f64, g: Option<(f64, bool)>| Hardware {
+            cpu_name: "x".into(),
+            cpu_cores: 8,
+            ram_gb: ram,
+            avx2: true,
+            gpus: g.map(|(vram_gb, integrated)| Gpu { name: "g".into(), vendor: Vendor::Nvidia, vram_gb, integrated }).into_iter().collect(),
+        };
+        let vulkan = crate::engine::find("sd-vulkan");
+        let cpu = crate::engine::find("sd-cpu");
+        let gpus = [None, Some((0.5, true)), Some((2.0, false)), Some((4.0, false)), Some((6.0, false)), Some((8.0, false)),
+            Some((12.0, false)), Some((16.0, false)), Some((24.0, false))];
+        let models: Vec<ImageModel> = catalog().into_iter().flat_map(|m| if m.edits { vec![m.clone(), m.for_editing()] } else { vec![m] }).collect();
+        for m in &models {
+            for g in gpus {
+                let build = if g.is_some() { vulkan } else { cpu };
+                let mut last = Fit::TooBig;
+                for ram in [7.8, 12.0, 16.0, 24.0, 32.0, 64.0] {
+                    let hw = pc(ram, g);
+                    let rated = fit_for(m, &hw, build).0;
+                    let at = format!("{} (needs {:?}), {ram} GB RAM, {g:?}", m.id, m.need_gb);
+                    assert!(rated <= last, "more memory rated worse: {at}");
+                    last = rated;
+                    if rated != Fit::TooBig {
+                        let made = plan(m, &hw, build, ram * USUALLY_FREE, "square");
+                        assert!(made.is_ok(), "rated {rated:?} but refused with the memory that is usually free: {at}: {}", made.unwrap_err());
+                    }
+                }
+            }
+        }
+        // What is recommended can be made.
+        for g in gpus {
+            for ram in [7.8, 12.0, 16.0, 32.0, 64.0] {
+                let (hw, build) = (pc(ram, g), if g.is_some() { vulkan } else { cpu });
+                if let Some(id) = recommend(&hw, build) {
+                    assert_ne!(fit_for(&find(&id).unwrap(), &hw, build).0, Fit::TooBig, "{id}, {ram} GB RAM, {g:?}");
+                }
+                if let Some(id) = recommend_editing(&hw, build) {
+                    let m = find(&id).unwrap();
+                    assert!(m.edits, "{id} can't edit");
+                    assert_ne!(fit_for(&m.for_editing(), &hw, build).0, Fit::TooBig, "{id} (editing), {ram} GB RAM, {g:?}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn every_image_model_shows_its_license() {
         for m in catalog() {
@@ -647,6 +719,12 @@ mod tests {
         let pick = recommend(&pc, cpu).and_then(|id| find(&id)).expect("a model");
         assert!(pick.need_gb[1] <= pc.ram_gb * 0.5, "{}", pick.id);
         assert_eq!(recommend_editing(&pc, cpu), None);
+        // A "16 GB" PC (15.8 reported) without a graphics card: editing with FLUX.2 klein needs 8 GB at the
+        // small size, more than half of it, and would be refused most of the time: not recommended.
+        let pc16 = Hardware { ram_gb: 15.8, ..pc.clone() };
+        assert_eq!(recommend_editing(&pc16, cpu), None);
+        let pick = recommend(&pc16, cpu).and_then(|id| find(&id)).expect("a model");
+        assert!(pick.need_gb[1] <= pc16.ram_gb * 0.5, "{}", pick.id);
     }
 
     #[test]

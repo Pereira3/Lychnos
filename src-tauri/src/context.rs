@@ -225,6 +225,37 @@ mod tests {
         assert_eq!(auto_ctx(&dense14b(), &tiny, vulkan), auto_ctx(&dense14b(), &pc(64.0, None), None));
     }
 
+    /// The context rules, checked over many PCs (see `models::tests::ratings_never_contradict_themselves`).
+    #[test]
+    fn context_sizes_never_contradict_themselves() {
+        let vulkan = crate::engine::find("llama-vulkan");
+        let card = |gb: f64| Gpu { name: "g".into(), vendor: crate::hardware::Vendor::Nvidia, vram_gb: gb, integrated: false };
+        let small = ModelInfo { file_bytes: (2.5 * GB) as u64, ..dense14b() };
+        let rams = [4.0, 8.0, 16.0, 32.0, 64.0, 128.0];
+        for info in [qwen30b(), dense14b(), small] {
+            for v in [None, Some(4.0), Some(8.0), Some(12.0), Some(24.0), Some(48.0)] {
+                let build = if v.is_some() { vulkan } else { None };
+                let mut last_auto = 0;
+                for &ram in &rams {
+                    let hw = pc(ram, v.map(card));
+                    let at = format!("{} GB file, {ram} GB RAM, card {v:?}", info.file_bytes as f64 / GB);
+                    // A bigger context is never rated better.
+                    let opts = options(&info, &hw, build);
+                    assert!(opts.windows(2).all(|w| w[1].fit >= w[0].fit), "bigger context rated better: {at}");
+                    // Auto is one of the sizes offered, never "too big" unless even the smallest is, and
+                    // comfortable whenever any size is.
+                    let auto = auto_ctx(&info, &hw, build);
+                    let rated = opts.iter().find(|o| o.value == auto).unwrap_or_else(|| panic!("auto {auto} not offered: {at}")).fit;
+                    assert!(rated != Fit::TooBig || opts[0].fit == Fit::TooBig, "auto too big: {at}");
+                    assert!(rated.comfortable() || !opts.iter().any(|o| o.fit.comfortable()), "auto not comfortable: {at}");
+                    // More memory in the PC never gives a smaller Auto.
+                    assert!(auto >= last_auto, "more memory, smaller auto: {at}");
+                    last_auto = auto;
+                }
+            }
+        }
+    }
+
     #[test]
     fn never_beyond_trained_context() {
         let mut m = qwen30b();

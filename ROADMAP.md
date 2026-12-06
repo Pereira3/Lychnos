@@ -67,6 +67,11 @@ See also **Known limitations** at the end.
   stays loaded during image creation when both fit). Option: keep two text models loaded when memory clearly allows.
 - Demand ratings use the graphics card's *total* memory; measure the image models' memory on a discrete GPU too
   (they were measured on a built-in GPU) to refine their ratings.
+- **Try the ratings on real PCs with a graphics card of their own.** The rules for those PCs (and for PCs with
+  little memory) are only tested with simulated hardware: automated tests sweep many combinations of memory, card
+  and model size and check that the ratings never contradict themselves or the memory check, but the thresholds
+  themselves (what counts as low, medium or high demand, and how fast a model shared between card and processor
+  really is) were measured on one PC with a built-in GPU. Adjust them after trying an NVIDIA and an AMD card.
 
 ### Attachments
 - Spreadsheets (.xlsx), presentations (.pptx), OpenDocument.

@@ -140,8 +140,9 @@ Besides the built-in list, you can add almost any model published in **GGUF** fo
    **GGUF** (publishers such as *bartowski*, *unsloth* or *ggml-org* convert most popular models).
 2. Copy the page's link, e.g. `https://huggingface.co/bartowski/Llama-3.2-3B-Instruct-GGUF`.
 3. **Setup → Models → Add another text model from Hugging Face**: paste it and click **Look up**.
-4. Lychnos lists the available sizes with how well each fits your PC and marks one **Recommended**
-   (usually *Q4_K_M*, a good balance of quality and size). Click **Add & download**.
+4. Lychnos lists the available sizes with how demanding each is for your PC and marks one **Recommended**
+   (usually *Q4_K_M*, a good balance of quality and size; a higher-quality size when your PC runs it easily).
+   Click **Add & download**.
 
 The model then appears in your list ("Added by you") and works like the built-in ones: download progress and
 resume, fingerprint verification, memory and context safeguards. **Remove** takes it off the list and deletes it.

@@ -106,6 +106,20 @@ docs; three in the ratings and the image memory plan. Fixed in a follow-up commi
   hands the task to another downloaded one; a higher-quality Hugging Face file is only suggested for an ordinary
   model if it still fits in the graphics card; ✏️ Edit sits on wide pictures instead of beside them; a file pasted
   or dropped while the Switch / Keep question is open stops the send instead of being sent along.
+- **Sweep tests for the ratings** (after three reviews each found something in them): instead of a few examples,
+  tests now check the rules over many simulated PCs (memory 4 to 128 GB; no card, built-in GPU, cards of 2 to
+  48 GB; model sizes up to 70 GB; the context sweep without built-in GPUs): a bigger model is never rated better,
+  more memory or a bigger card never rates worse, a card is never worse than none, mixture-of-experts is never
+  worse than ordinary, Auto context is a comfortable size whenever one exists, and an image model that is not
+  "too big" passes the memory check with the memory a PC usually has free. The image sweep found two more cases, fixed: a PC that only makes the smaller picture
+  size comfortably is "medium" at best (it was "low", better than a PC with more memory making the full size),
+  and image ratings now call the memory check itself (`images::fit_for` → `plan`), so the two can't disagree.
+- **Final review** (one reviewer, only the changes made after `33b938d`; agreed beforehand to be the last one
+  unless it found a high-severity or security problem): no high, security or medium findings; six low ones.
+  Applied: the Hugging Face suggestion also prefers a file that stays in the graphics card in its fallbacks, a
+  clearer note for image models rated at the smaller size, the right message when a pasted file is still being
+  read. Not applied: when the image model is deleted, its replacement is chosen by quality only, not by what this
+  PC runs (rare: several image models on a PC with little memory; choose another in Setup).
 Left as they are (low): the context size shown as Auto in Settings doesn't count a vision add-on's memory (the
 check at start does); if Lychnos is killed while making an image, the work folder with the copy of the picture
 stays until the next start (it is cleared at every start); scrolling up by a few pixels while a fast answer

@@ -511,6 +511,81 @@ mod tests {
         Hardware { cpu_name: "x".into(), cpu_cores: 8, ram_gb: ram, avx2: true, gpus: gpus.into_iter().collect() }
     }
 
+    /// The rules every rating must follow, checked over many PCs and model sizes (instead of a few
+    /// examples): this is what keeps a change to the rating rules from contradicting itself.
+    #[test]
+    fn ratings_never_contradict_themselves() {
+        let gpu = crate::engine::find("llama-vulkan");
+        let cpu = crate::engine::find("llama-cpu");
+        let rams = [0.0, 4.0, 8.0, 12.0, 16.0, 24.0, 32.0, 48.0, 64.0, 128.0];
+        let cards = [0.0, 2.0, 4.0, 6.0, 8.0, 11.0, 12.0, 16.0, 24.0, 32.0, 48.0];
+        let needs: Vec<f64> = (1..=140).map(|n| n as f64 * 0.5).collect();
+        let built_in = |ram: f64| {
+            let mut hw = pc(ram, Some(0.5));
+            hw.gpus[0].integrated = true;
+            hw
+        };
+        for &ram in &rams {
+            // Every kind of PC with this much memory: (hardware, engine build).
+            let mut pcs = vec![(pc(ram, None), cpu), (built_in(ram), gpu)];
+            pcs.extend(cards.iter().map(|&v| (pc(ram, Some(v)), gpu)));
+            for (i, (hw, build)) in pcs.iter().enumerate() {
+                for moe in [false, true] {
+                    let mut last = (Fit::Low, Fit::Low);
+                    for &need in &needs {
+                        let f = fit(need, hw, *build, moe).0;
+                        let m = memory_fit(need, hw, *build);
+                        let at = format!("{need} GB, {ram} GB RAM, PC {i}, moe {moe}");
+                        // A bigger model is never rated better.
+                        assert!(f >= last.0 && m >= last.1, "bigger rated better: {at}");
+                        last = (f, m);
+                        // Speed can only make a rating worse than memory alone.
+                        assert!(f >= m, "rating better than its memory: {at}");
+                        // A mixture-of-experts model is never rated worse than an ordinary one of the same size.
+                        assert!(fit(need, hw, *build, true).0 <= fit(need, hw, *build, false).0, "moe worse: {at}");
+                        // A graphics card with its own memory never makes the rating worse than no card...
+                        if i >= 2 {
+                            assert!(f <= fit(need, &pcs[0].0, cpu, moe).0, "card worse than none: {at}");
+                            assert!(m <= memory_fit(need, &pcs[0].0, cpu), "card worse than none (memory): {at}");
+                        }
+                        // ...and a bigger card never makes it worse than a smaller one.
+                        if i >= 3 {
+                            assert!(f <= fit(need, &pcs[i - 1].0, gpu, moe).0, "bigger card worse: {at}");
+                            assert!(m <= memory_fit(need, &pcs[i - 1].0, gpu), "bigger card worse (memory): {at}");
+                        }
+                    }
+                }
+            }
+        }
+        // More memory in the PC never makes a rating worse.
+        for pair in rams.windows(2) {
+            for &need in &needs {
+                for moe in [false, true] {
+                    for v in cards.iter().map(|&v| Some(v)).chain([None]) {
+                        let build = if v.is_some() { gpu } else { cpu };
+                        let (less, more) = (pc(pair[0], v), pc(pair[1], v));
+                        assert!(fit(need, &more, build, moe).0 <= fit(need, &less, build, moe).0, "{need} GB, {pair:?}, {v:?}");
+                        assert!(memory_fit(need, &more, build) <= memory_fit(need, &less, build), "{need} GB, {pair:?}, {v:?}");
+                    }
+                    let (less, more) = (built_in(pair[0]), built_in(pair[1]));
+                    assert!(fit(need, &more, gpu, moe).0 <= fit(need, &less, gpu, moe).0, "{need} GB, built-in, {pair:?}");
+                }
+            }
+        }
+        // What is recommended is never "too big", on any of these PCs.
+        for &ram in &rams[1..] {
+            for v in cards.iter().map(|&v| Some(v)).chain([None]) {
+                let (hw, build) = (pc(ram, v), if v.is_some() { gpu } else { cpu });
+                for role in [Role::Chat, Role::Coding, Role::Vision] {
+                    if let Some(id) = recommend(role, &hw, build) {
+                        let m = catalog().into_iter().find(|m| m.id == id).unwrap();
+                        assert_ne!(fit(m.need_gb, &hw, build, m.moe).0, Fit::TooBig, "{id} on {ram} GB, {v:?}");
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn built_in_model_ids_are_valid() {
         // An ID that isn't valid is refused everywhere (download, select, roles).
@@ -549,6 +624,7 @@ mod tests {
         // Also for mixture-of-experts models (2 GB card, 24 GB RAM, 14 GB model).
         assert!(fit(14.0, &pc(24.0, Some(2.0)), gpu, true).0 <= fit(14.0, &pc(24.0, None), cpu, true).0);
         assert_eq!(fit(4.0, &pc(16.0, Some(4.0)), gpu, false).0, Fit::Low);
+        assert_eq!(fit(7.0, &pc(16.0, Some(4.0)), gpu, false).0, Fit::Medium);
         // More card memory never gives a worse rating either (a 21 GB mixture-of-experts model, 64 GB RAM).
         let by_card: Vec<Fit> = [None, Some(4.0), Some(12.0), Some(24.0), Some(32.0)]
             .into_iter()
@@ -570,7 +646,6 @@ mod tests {
         assert_eq!(fit(21.0, &built_in, gpu, true).0, Fit::High);
         assert_eq!(memory_fit(21.0, &built_in, gpu), Fit::High);
         assert_eq!(memory_fit(26.0, &pc(32.0, None), cpu), Fit::TooBig);
-        assert_eq!(fit(7.0, &pc(16.0, Some(4.0)), gpu, false).0, Fit::Medium);
     }
 
     #[test]

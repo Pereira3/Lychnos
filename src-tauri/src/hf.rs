@@ -256,6 +256,8 @@ pub async fn lookup(
     let pick = WHEN_EASY
         .iter()
         .find_map(|q| out.iter().position(|f| f.fit == Fit::Low && stays_on_card(f.need_gb) && f.quant == *q))
+        .or_else(|| BALANCED.iter().find_map(|q| out.iter().position(|f| f.fit.comfortable() && stays_on_card(f.need_gb) && f.quant == *q)))
+        .or_else(|| out.iter().rposition(|f| f.fit.comfortable() && stays_on_card(f.need_gb)))
         .or_else(|| BALANCED.iter().find_map(|q| out.iter().position(|f| f.fit.comfortable() && f.quant == *q)))
         .or_else(|| out.iter().rposition(|f| f.fit.comfortable()));
     if let Some(i) = pick {

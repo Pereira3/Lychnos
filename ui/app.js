@@ -1228,7 +1228,8 @@ $("#composer").onsubmit = async (e) => {
   // Dismissed, or another chat was opened meanwhile: nothing is sent (the message stays in the box).
   if (keepLoaded === null || ui.chatId !== askedIn) return;
   // A file pasted or dropped while the question was open isn't part of what was asked about.
-  if (ui.reading || ui.pending.length !== files.length || ui.pending.some((a, i) => a !== files[i])) {
+  if (ui.reading) { toast("Wait a moment: an attached file is still being read."); return; }
+  if (ui.pending.length !== files.length || ui.pending.some((a, i) => a !== files[i])) {
     toast("The attached files changed. Send the message again.");
     return;
   }
