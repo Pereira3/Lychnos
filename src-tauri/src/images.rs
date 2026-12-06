@@ -30,7 +30,7 @@ pub struct ImageModel {
     #[serde(default)]
     pub license: String,
     /// Where the license can be read.
-    #[serde(default)]
+    #[serde(default, alias = "license_url")]
     pub license_url: String,
     /// Memory needed while making an image (GB), measured: [at the full size, at the small size].
     #[serde(alias = "need_gb")]
@@ -182,7 +182,7 @@ pub fn fit_for(m: &ImageModel, hw: &Hardware, build: Option<&Build>) -> (Fit, St
             let split = hw.best_gpu().is_some_and(|g| !g.integrated && need > g.vram_gb * 0.95);
             let files = (m.download_gb() + 1.0) / hw.ram_gb.max(1.0);
             match () {
-                _ if split && files > 0.5 => (Fit::TooBig, "Too big for this PC's memory".to_string()),
+                _ if split && files > 0.65 => (Fit::TooBig, "Too big for this PC's memory".to_string()),
                 _ if split && files > 0.35 && f < Fit::High => {
                     (Fit::High, "Partly on the graphics card; its files also take much of the normal memory".to_string())
                 }
@@ -199,9 +199,11 @@ pub fn fit_for(m: &ImageModel, hw: &Hardware, build: Option<&Build>) -> (Fit, St
         }
         return full;
     }
+    // On the processor everything is in normal memory, next to Windows and other programs (`plan`
+    // keeps a reserve): more than half of the PC's memory would be refused every time.
     let (f, note) = fit(m.need_gb[1], hw, build, true);
-    if f == Fit::TooBig {
-        return (f, note);
+    if f == Fit::TooBig || m.need_gb[1] > hw.ram_gb * 0.5 {
+        return (Fit::TooBig, if f == Fit::TooBig { note } else { "Too big for this PC's memory".into() });
     }
     (Fit::High, "Works on the processor alone: a few minutes per image".into())
 }
@@ -270,16 +272,6 @@ pub fn plan(m: &ImageModel, hw: &Hardware, build: Option<&Build>, available_ram_
     let budget = crate::context::live_budget_gb(hw, build, available_ram_gb);
     let gpu = uses_gpu(hw, build);
     let options: &[(u32, f64)] = if gpu { &[(m.side[0], m.need_gb[0]), (m.side[1], m.need_gb[1])] } else { &[(m.side[1], m.need_gb[1])] };
-    let Some(&(side, need)) = options.iter().find(|(_, need)| *need <= budget) else {
-        let least = options.last().map_or(0.0, |o| o.1);
-        bail!(
-            "Not enough free memory to create an image safely: {} needs about {least:.0} GB, and about {budget:.1} GB is \
-             free after keeping a reserve for Windows. Close other programs, or choose a smaller image model in Setup.",
-            m.name
-        );
-    };
-    let note = (gpu && side < m.side[0]).then(|| "made smaller than usual to fit the free memory".to_string());
-    let offload = matches!(build.filter(|b| b.uses_gpu).and_then(|_| hw.best_gpu()), Some(g) if !g.integrated && need > g.vram_gb * 0.95);
     // The cap covers the engine's own (system) memory, not the graphics card's: free RAM minus the
     // same reserve for Windows as above.
     let ram_free = available_ram_gb - (hw.ram_gb * 0.1).max(2.0);
@@ -287,7 +279,19 @@ pub fn plan(m: &ImageModel, hw: &Hardware, build: Option<&Build>, available_ram_
     // model's files in normal memory: they must fit there too (under the cap), or it would only fail
     // after loading for a while.
     let weights = m.download_gb() + 1.0;
-    if offload && weights > ram_free {
+    let card = crate::models::has_card(hw, build);
+    let splits = |need: f64| card && !crate::models::card_holds(need, hw, build);
+    // The first size (the full one first) that fits the free memory, also counting the files when split.
+    let fits_budget = |need: f64| need <= budget;
+    let Some(&(side, need)) = options.iter().find(|(_, need)| fits_budget(*need) && !(splits(*need) && weights > ram_free)) else {
+        if !options.iter().any(|(_, need)| fits_budget(*need)) {
+            let least = options.last().map_or(0.0, |o| o.1);
+            bail!(
+                "Not enough free memory to create an image safely: {} needs about {least:.0} GB, and about {budget:.1} GB is \
+                 free after keeping a reserve for Windows. Close other programs, or choose a smaller image model in Setup.",
+                m.name
+            );
+        }
         bail!(
             "Not enough free memory to create an image safely: the graphics card has too little memory of its own for {}, \
              so its files (about {weights:.0} GB) must also fit in the PC's normal memory, and about {:.1} GB is free after \
@@ -295,7 +299,9 @@ pub fn plan(m: &ImageModel, hw: &Hardware, build: Option<&Build>, available_ram_
             m.name,
             ram_free.max(0.0)
         );
-    }
+    };
+    let note = (gpu && side < m.side[0]).then(|| "made smaller than usual to fit the free memory".to_string());
+    let offload = splits(need);
     let ram_free = ram_free.max(1.0);
     Ok(Plan { size: size_for(side, shape), side, offload, memory_limit: (ram_free * 1024.0 * 1024.0 * 1024.0) as u64, note })
 }
@@ -614,9 +620,33 @@ mod tests {
         assert_eq!(p.size, (1024, 1024));
         // The cap never exceeds what was free (minus the reserve).
         assert!(p.memory_limit < 20 * 1024 * 1024 * 1024);
-        // Graphics card too small, and the model's files don't fit in the free normal memory: refused
-        // up front (16 GB PC, 8 GB card, 8 GB free: the budget looks fine, but ~7.7 GB of files > 6 GB).
-        assert!(plan(&z, &pc(16.0, Some(gpu(8.0, false))), vulkan, 8.0, "square").is_err());
+        // The full size would be split with normal memory, but the model's files don't fit in what is
+        // free there (16 GB PC, 8 GB card, 8 GB free: ~7.7 GB of files > 6 GB): the small size, which
+        // fits in the card alone, is made instead.
+        let p = plan(&z, &pc(16.0, Some(gpu(8.0, false))), vulkan, 8.0, "square").unwrap();
+        assert_eq!((p.size, p.offload, p.note.is_some()), ((512, 512), false, true));
+        // A card too small for either size, and the files don't fit in the free normal memory: refused
+        // up front (it would only fail after loading for a while).
+        let refused = plan(&z, &pc(16.0, Some(gpu(4.0, false))), vulkan, 8.0, "square").unwrap_err().to_string();
+        assert!(refused.contains("its files"), "{refused}");
+    }
+
+    #[test]
+    fn every_image_model_shows_its_license() {
+        for m in catalog() {
+            assert!(!m.license.is_empty() && m.license_url.starts_with("https://"), "{}", m.id);
+        }
+    }
+
+    #[test]
+    fn nothing_is_recommended_that_can_never_start() {
+        use crate::hardware::Hardware;
+        // 8 GB PC without a graphics card: only a model whose small size leaves room for Windows.
+        let pc = Hardware { cpu_name: "x".into(), cpu_cores: 8, ram_gb: 7.8, avx2: true, gpus: vec![] };
+        let cpu = crate::engine::find("sd-cpu");
+        let pick = recommend(&pc, cpu).and_then(|id| find(&id)).expect("a model");
+        assert!(pick.need_gb[1] <= pc.ram_gb * 0.5, "{}", pick.id);
+        assert_eq!(recommend_editing(&pc, cpu), None);
     }
 
     #[test]

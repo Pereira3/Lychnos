@@ -73,8 +73,9 @@ Two read-only reviews (backend; UI and docs): no high-severity findings. Fixed:
   went to a new chat and ✏️ Edit did nothing. Fixed with `rename_all_fields` on `ChatEvent`.
 - **Keeping the chat model loaded on a built-in GPU** now also requires both models to fit in half of the PC's
   memory (what a built-in GPU can use), not only in the memory free at that moment.
-- **Switch / Keep question:** the message, its attachments and the bar's buttons can't be changed while the
-  question is open (before, the text and files from before the question were sent). An answer given in a new chat
+- **Switch / Keep question:** the message and the bar's buttons can't be changed while the question is open, and
+  if a file is pasted or dropped meanwhile the message is not sent (before, the text and files from before the
+  question were sent). An answer given in a new chat
   that was never sent no longer applies to the next new chat.
 - **Scrolling:** opening "Thought process" or a sources list at the bottom no longer jumps to the end; pictures
   keep their size when a chat is drawn again, so a reader scrolled up keeps their place.
@@ -85,6 +86,30 @@ Left as they are (low): the ↓ button, help panel and messages can overlap a ta
 files; a few ratings still differ between a built-in GPU and a card with its own memory for the same model; the
 image engine reads the picture to edit outside the sandbox (it is the sandboxed helper's re-saved copy, and the
 engine is memory-capped).
+
+### Third independent review, of the commit (2026-12-06)
+Two more read-only reviews of commit `33b938d`: no high-severity findings; none of medium severity in the UI and
+docs; three in the ratings and the image memory plan. Fixed in a follow-up commit:
+- **An image was refused where a smaller one would have worked:** when the full size had to be split between the
+  graphics card and normal memory and the model's files didn't fit in the free normal memory, `images::plan`
+  stopped instead of trying the small size (which may fit in the card alone). It now tries each size in turn.
+- **"Never rated worse than without a graphics card" had a gap:** a model using 80 to 95% of the card was "medium"
+  where the same PC without a card said "low" (and a bigger card could give a worse rating). The comparison now
+  covers that case too; tests check several model sizes and card sizes.
+- **Limits for "too big" were tighter than in 0.1.1** on PCs without a graphics card of their own (65% of the
+  memory, before 80% on the processor and 70% on a built-in GPU): a 21 GB model on a 32 GB PC became "not
+  recommended" and some context sizes were greyed out, although they start. The 0.1.1 limits are back (low up to
+  35%, medium up to 60% / 50%, high up to 80% / 70%).
+- Also: image models' license link was always empty (the catalog field was not read; a test now checks every
+  image model has one); on a processor-only PC an image model is no longer recommended when its small size needs
+  more than half of the memory (it would be refused every time); deleting the model used for creating images
+  hands the task to another downloaded one; a higher-quality Hugging Face file is only suggested for an ordinary
+  model if it still fits in the graphics card; ✏️ Edit sits on wide pictures instead of beside them; a file pasted
+  or dropped while the Switch / Keep question is open stops the send instead of being sent along.
+Left as they are (low): the context size shown as Auto in Settings doesn't count a vision add-on's memory (the
+check at start does); if Lychnos is killed while making an image, the work folder with the copy of the picture
+stays until the next start (it is cleared at every start); scrolling up by a few pixels while a fast answer
+streams can be pulled back to the bottom (as in 0.1.1).
 
 ## 0.1.1 interface changes (2026-12-06)
 - Chat bar: one box with the message on top and Attach / Code / Image (+ shape) / Web as on-off buttons below;

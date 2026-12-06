@@ -86,7 +86,7 @@ Windows 10; the installer adds it only if it is missing.
 Each task shows the best model for your PC, with a button to use or download it. Usually only one model fits in
 memory, so when a chat needs a different one Lychnos loads it first (a few seconds to a minute) and says so in the
 chat. When the model already loaded could answer too (for example a model that reads images, in a chat without
-images), Lychnos asks whether to switch or keep it, and remembers the answer for that chat until it is closed. The top bar always shows
+images), Lychnos asks whether to switch or keep it, and remembers the answer for that chat until Lychnos is closed. The top bar always shows
 which model is loaded. In **Setup → Models**, each model card says what it is best at, and the buttons above the list
 filter by task.
 

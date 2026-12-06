@@ -904,7 +904,7 @@ function createdImagesEl(list, chatId) {
     const img = document.createElement("img");
     img.alt = a.name;
     img.title = "Click to open (you can save or print it from there)";
-    holdSize(img, a.id);
+    holdSize(img, "full:" + a.id);
     if (chatId) invoke("created_image", { chatId, id: a.id }).then((u) => { if (u.startsWith("data:image/png;base64,")) img.src = u; }).catch(() => {});
     img.onclick = () => call("open_attachment", { chatId, id: a.id }).catch(() => {});
     box.appendChild(withEditButton(img, chatId, a));
@@ -927,7 +927,7 @@ function withEditButton(img, chatId, a) {
 }
 
 function startEdit(chatId, a, thumb) {
-  if (ui.generating || !chatId || chatId !== ui.chatId) return;
+  if (ui.generating || ui.asking || !chatId || chatId !== ui.chatId) return;
   if (!imageReady()) return;
   ui.editSource = { id: a.id, name: a.name, thumb };
   if (!ui.imageMode) { ui.imageMode = true; renderImageToggle(); }
@@ -950,7 +950,7 @@ function attachmentsEl(list, chatId) {
     if (a.kind === "image") {
       const img = document.createElement("img");
       img.alt = a.name;
-      holdSize(img, a.id);
+      holdSize(img, "thumb:" + a.id);
       if (a.thumb) img.src = a.thumb;
       else if (chatId) invoke("attachment_thumb", { chatId, id: a.id }).then((u) => { if (u.startsWith("data:image/png;base64,")) img.src = u; }).catch(() => {});
       el.appendChild(chatId ? withEditButton(img, chatId, a) : img);
@@ -1136,9 +1136,14 @@ const grow = new ResizeObserver(() => {
 });
 // Opening "Thought process" or a list of sources is the reader looking at that part: the view stays
 // there instead of following to the bottom.
-$("#messages").addEventListener("click", (e) => { if (e.target.closest("summary")) scroller.stick = false; });
+// (Not in the answer still being written: it keeps following.)
+$("#messages").addEventListener("click", (e) => {
+  const s = e.target.closest("summary");
+  if (s && !s.closest(".msg")?.querySelector(".typing")) scroller.stick = false;
+});
 // Pictures arrive a moment after their message is shown. Their size on screen is remembered, so a
-// message shown again takes its final height at once and the reader's place is kept.
+// message shown again takes its final height at once and the reader's place is kept. `id` says which
+// picture and how it is shown (the same picture can appear large and as a small thumbnail).
 const imgSizes = new Map();
 function holdSize(img, id) {
   const s = imgSizes.get(id);
@@ -1202,7 +1207,7 @@ $("#composer").onsubmit = async (e) => {
   if (ui.generating) { invoke("stop_generation"); return; }
   if (ui.asking) return; // the switch question is open
   const text = input.value.trim();
-  const files = ui.pending;
+  const files = [...ui.pending];
   if (ui.reading) { toast("Wait a moment: an attached file is still being read."); return; }
   if (ui.imageMode) { if (text) createImage(text); return; }
   if ((!text && !files.length) || ui.status.phase !== "ready") return;
@@ -1222,7 +1227,11 @@ $("#composer").onsubmit = async (e) => {
   }
   // Dismissed, or another chat was opened meanwhile: nothing is sent (the message stays in the box).
   if (keepLoaded === null || ui.chatId !== askedIn) return;
-  if (ui.pending !== files) { toast("The attached files changed. Send the message again."); return; }
+  // A file pasted or dropped while the question was open isn't part of what was asked about.
+  if (ui.reading || ui.pending.length !== files.length || ui.pending.some((a, i) => a !== files[i])) {
+    toast("The attached files changed. Send the message again.");
+    return;
+  }
   input.value = "";
   autosize();
   ui.pending = [];

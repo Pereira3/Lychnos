@@ -154,13 +154,19 @@ fn processor_speed(need_gb: f64, splits_well: bool) -> Fit {
     }
 }
 
+/// The share of the PC's memory up to which a model is medium / high demand when it runs on the
+/// processor. Beyond the second it is too big (the same limits as before the demand ratings).
+const ON_PROCESSOR: [f64; 2] = [0.6, 0.8];
+/// The same for a built-in GPU, which can use about half of the PC's memory comfortably.
+const BUILT_IN: [f64; 2] = [0.5, 0.7];
+
 /// How much of the PC's normal memory a model takes when all of it is there.
-fn by_ram(need_gb: f64, ram: f64) -> Fit {
+fn by_ram(need_gb: f64, ram: f64, [medium, high]: [f64; 2]) -> Fit {
     if need_gb <= ram * 0.35 {
         Fit::Low
-    } else if need_gb <= ram * 0.5 {
+    } else if need_gb <= ram * medium {
         Fit::Medium
-    } else if need_gb <= ram * 0.65 {
+    } else if need_gb <= ram * high {
         Fit::High
     } else {
         Fit::TooBig
@@ -172,7 +178,12 @@ fn card_gb(hw: &Hardware, build: Option<&Build>) -> Option<f64> {
     build.filter(|b| b.uses_gpu).and_then(|_| hw.best_gpu()).filter(|g| !g.integrated).map(|g| g.vram_gb)
 }
 
-/// Whether something that needs `need_gb` fits entirely in the graphics card's own memory.
+/// Whether the build in use runs on a graphics card with its own memory.
+pub fn has_card(hw: &Hardware, build: Option<&Build>) -> bool {
+    card_gb(hw, build).is_some()
+}
+
+/// Whether something that needs `need_gb` fits entirely in that card's memory.
 pub fn card_holds(need_gb: f64, hw: &Hardware, build: Option<&Build>) -> bool {
     card_gb(hw, build).is_some_and(|vram| need_gb <= vram * 0.95)
 }
@@ -180,8 +191,12 @@ pub fn card_holds(need_gb: f64, hw: &Hardware, build: Option<&Build>) -> bool {
 /// Memory only, without judging speed: how much of this PC's memory `need_gb` takes. Used for
 /// context sizes, where the model is already chosen and only the memory changes.
 pub fn memory_fit(need_gb: f64, hw: &Hardware, build: Option<&Build>) -> Fit {
-    let whole_in_ram = by_ram(need_gb, hw.ram_gb);
-    let Some(vram) = card_gb(hw, build) else { return whole_in_ram };
+    let vram = match build.filter(|b| b.uses_gpu).and_then(|_| hw.best_gpu()) {
+        Some(g) if !g.integrated => g.vram_gb,
+        Some(_) => return by_ram(need_gb, hw.ram_gb, BUILT_IN),
+        None => return by_ram(need_gb, hw.ram_gb, ON_PROCESSOR),
+    };
+    let whole_in_ram = by_ram(need_gb, hw.ram_gb, ON_PROCESSOR);
     let in_ram = need_gb - vram * 0.95;
     let with_card = if need_gb <= vram * 0.8 {
         Fit::Low
@@ -197,7 +212,7 @@ pub fn memory_fit(need_gb: f64, hw: &Hardware, build: Option<&Build>) -> Fit {
 
 /// Everything on the processor, where big models are slow.
 fn on_processor(need_gb: f64, ram: f64, splits_well: bool) -> (Fit, String) {
-    let by_memory = by_ram(need_gb, ram);
+    let by_memory = by_ram(need_gb, ram, ON_PROCESSOR);
     let by_speed = processor_speed(need_gb, splits_well);
     match by_memory.max(by_speed) {
         Fit::Low => (Fit::Low, format!("Runs on the processor ({ram} GB RAM)")),
@@ -220,7 +235,10 @@ pub fn fit(need_gb: f64, hw: &Hardware, build: Option<&Build>, splits_well: bool
         Some(g) if !g.integrated => {
             let vram = g.vram_gb;
             let on_card = vram * 0.95;
-            if need_gb <= vram * 0.8 {
+            // The part on the card only helps, so a PC with a graphics card is never rated worse than
+            // the same PC without one (`alone`).
+            let alone = on_processor(need_gb, ram, splits_well).0;
+            if need_gb <= vram * 0.8 || (need_gb <= on_card && alone == Fit::Low) {
                 return (Fit::Low, format!("Runs on the graphics card ({vram} GB)"));
             }
             if need_gb <= on_card {
@@ -248,9 +266,7 @@ pub fn fit(need_gb: f64, hw: &Hardware, build: Option<&Build>, splits_well: bool
                     _ => (Fit::High, "Shared between the graphics card and the processor: works, but slowly".into()),
                 }
             };
-            // The part on the card only helps, so a PC with a small graphics card is never rated
-            // worse than the same PC without one.
-            match on_processor(need_gb, ram, splits_well).0 {
+            match alone {
                 alone if alone >= shared.0 => shared,
                 Fit::Low => (Fit::Low, "Shared between the graphics card and RAM: light for this PC".into()),
                 Fit::Medium => (Fit::Medium, "Shared between the graphics card and RAM, using a good part of the memory".into()),
@@ -258,7 +274,7 @@ pub fn fit(need_gb: f64, hw: &Hardware, build: Option<&Build>, splits_well: bool
             }
         }
         // A built-in GPU shares the PC's memory (it can use about half of it comfortably).
-        Some(_) => match by_ram(need_gb, ram) {
+        Some(_) => match by_ram(need_gb, ram, BUILT_IN) {
             Fit::Low => (Fit::Low, format!("Runs comfortably in the memory the built-in GPU uses ({ram} GB PC)")),
             Fit::Medium => (Fit::Medium, "Uses a good part of this PC's memory".into()),
             Fit::High => (Fit::High, "Uses most of this PC's memory: close other programs".into()),
@@ -524,7 +540,7 @@ mod tests {
     fn a_small_graphics_card_is_never_worse_than_none() {
         let gpu = crate::engine::find("llama-vulkan");
         let cpu = crate::engine::find("llama-cpu");
-        for need in [4.0, 7.0, 10.0, 11.0, 14.0] {
+        for need in [3.0, 3.5, 4.0, 7.0, 10.0, 11.0, 14.0] {
             let with_card = fit(need, &pc(16.0, Some(4.0)), gpu, false).0;
             let without = fit(need, &pc(16.0, None), cpu, false).0;
             assert!(with_card <= without, "{need} GB: {with_card:?} with a card, {without:?} without");
@@ -533,6 +549,27 @@ mod tests {
         // Also for mixture-of-experts models (2 GB card, 24 GB RAM, 14 GB model).
         assert!(fit(14.0, &pc(24.0, Some(2.0)), gpu, true).0 <= fit(14.0, &pc(24.0, None), cpu, true).0);
         assert_eq!(fit(4.0, &pc(16.0, Some(4.0)), gpu, false).0, Fit::Low);
+        // More card memory never gives a worse rating either (a 21 GB mixture-of-experts model, 64 GB RAM).
+        let by_card: Vec<Fit> = [None, Some(4.0), Some(12.0), Some(24.0), Some(32.0)]
+            .into_iter()
+            .map(|v| fit(21.0, &pc(64.0, v), if v.is_some() { gpu } else { cpu }, true).0)
+            .collect();
+        assert!(by_card.windows(2).all(|w| w[1] <= w[0]), "{by_card:?}");
+    }
+
+    #[test]
+    fn what_ran_before_the_demand_ratings_is_not_called_too_big() {
+        // A 21 GB model on a 32 GB PC without a graphics card of its own starts and runs: high demand,
+        // not "too big" (the limits are those of 0.1.1: 80% of the memory on the processor, 70% on a
+        // built-in GPU).
+        let cpu = crate::engine::find("llama-cpu");
+        let gpu = crate::engine::find("llama-vulkan");
+        assert_eq!(fit(21.0, &pc(32.0, None), cpu, true).0, Fit::High);
+        let mut built_in = pc(32.0, Some(0.5));
+        built_in.gpus[0].integrated = true;
+        assert_eq!(fit(21.0, &built_in, gpu, true).0, Fit::High);
+        assert_eq!(memory_fit(21.0, &built_in, gpu), Fit::High);
+        assert_eq!(memory_fit(26.0, &pc(32.0, None), cpu), Fit::TooBig);
         assert_eq!(fit(7.0, &pc(16.0, Some(4.0)), gpu, false).0, Fit::Medium);
     }
 

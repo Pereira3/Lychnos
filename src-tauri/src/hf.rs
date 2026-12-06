@@ -249,9 +249,13 @@ pub async fn lookup(
     // usual balance of quality and size when the PC is busier.
     const WHEN_EASY: [&str; 4] = ["Q8_0", "Q6_K", "Q5_K_M", "Q4_K_M"];
     const BALANCED: [&str; 6] = ["Q4_K_M", "Q4_K_S", "Q5_K_M", "IQ4_XS", "MXFP4", "Q4_0"];
+    // An ordinary model that can fit in the graphics card should: a bigger size that spills into normal
+    // memory is slower, whatever its rating.
+    let smallest_fits_card = out.first().is_some_and(|f| models::card_holds(f.need_gb, hw, build));
+    let stays_on_card = |need: f64| experts || !smallest_fits_card || models::card_holds(need, hw, build);
     let pick = WHEN_EASY
         .iter()
-        .find_map(|q| out.iter().position(|f| f.fit == Fit::Low && f.quant == *q))
+        .find_map(|q| out.iter().position(|f| f.fit == Fit::Low && stays_on_card(f.need_gb) && f.quant == *q))
         .or_else(|| BALANCED.iter().find_map(|q| out.iter().position(|f| f.fit.comfortable() && f.quant == *q)))
         .or_else(|| out.iter().rposition(|f| f.fit.comfortable()));
     if let Some(i) = pick {

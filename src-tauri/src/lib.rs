@@ -515,9 +515,12 @@ fn delete_image_model(state: State<AppState>, id: String) -> Res<()> {
         return Err("It is still downloading: cancel the download first.".into());
     }
     images::delete(&paths, &id).map_err(err)?;
+    // If it was the model for creating images, another downloaded one takes over (the best one), so
+    // 🎨 Image keeps working without a visit to Setup.
+    let other = images::catalog().into_iter().filter(|m| images::is_installed(&paths, m)).max_by_key(|m| m.gpu_score).map(|m| m.id);
     state.update_settings(|s| {
         if s.image_model.as_deref() == Some(id.as_str()) {
-            s.image_model = None;
+            s.image_model = other.clone();
         }
         if s.edit_model.as_deref() == Some(id.as_str()) {
             s.edit_model = None;
