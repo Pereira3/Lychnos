@@ -10,8 +10,16 @@ use crate::paths::{write_atomic, Paths};
 pub struct Settings {
     /// Engine build in use, e.g. "llama-vulkan".
     pub engine: Option<String>,
-    /// Model in use (catalog id).
+    /// Chat model: used for ordinary chats (catalog id).
     pub model: Option<String>,
+    /// Model roles: the model for coding chats (None = the chat model).
+    pub coding_model: Option<String>,
+    /// Model roles: the model for chats with images (None = the chat model, if it can see images).
+    pub vision_model: Option<String>,
+    /// Image engine build in use (stable-diffusion.cpp), e.g. "sd-vulkan".
+    pub image_engine: Option<String>,
+    /// Model roles: the model for creating images (images.rs catalog id).
+    pub image_model: Option<String>,
     /// Context window in tokens (how much of the conversation the model can see). 0 = Auto:
     /// the largest size that fits this PC comfortably (see context.rs).
     pub ctx_size: u32,
@@ -33,6 +41,10 @@ impl Default for Settings {
         Self {
             engine: None,
             model: None,
+            coding_model: None,
+            vision_model: None,
+            image_engine: None,
+            image_model: None,
             ctx_size: 0,
             auto_start: true,
             web_search: false,

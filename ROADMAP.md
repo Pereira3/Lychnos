@@ -1,139 +1,175 @@
 # Roadmap
 
-## Phases
+What is still to do, **most important first**. Finished work, and the decisions behind it, is in
+[docs/HISTORY.md](docs/HISTORY.md).
 
-| Phase | What | Status |
+## Priorities
+
+| # | What | Status |
 |---|---|---|
-| 1 | Engine install + recommendation, in-app model download, start/stop, streaming chat saved as files | ✅ Done (tested on Intel Arc Pro B390 / Vulkan / Qwen3 30B-A3B) |
-| 4a | Web search and page reading as model tools, off by default | ✅ Built — search + page reading verified live; end-to-end chat test pending |
-| 2 | Attach files and images to chats (vision models) | Planned |
-| 3 | Image generation (stable-diffusion.cpp, same engine-recommendation approach) | Planned |
-| 4b | MCP tools (local files, other apps) | Planned |
-| 5 | Agent mode (multi-step tasks chaining tools) | Planned |
-| — | Linux support | Later |
+| 1 | **Coding coworker**: agent mode for a project folder (phase 5) | Next |
+| 2 | Release follow-ups: real in-app update test, clean-PC install test, code signing | Open |
+| 3 | Improvements to what exists: models, attachments, images, web search, engines | Open |
+| 4 | Security follow-ups (residual risks) | Open |
+| 5 | MCP tools: local files, other apps (phase 4b) | On hold (not considered for now) |
+| 6 | Other platforms: **Linux**, **macOS**, **phones (Android first)** | Later |
 
-## Open items
+See also **Known limitations** at the end.
 
-### Memory spike while loading a model on built-in GPUs
-- **Seen:** 2026-12-04, loading Qwen3 30B-A3B (18.6 GB) with the Vulkan build on an Intel Arc Pro B390 (integrated, 64 GB RAM).
-  The PC ran critically low on memory during load; after loading, the engine used ~19 GB and 16 GB was free.
-- **Hypothesis (unverified):** with an integrated GPU, the model briefly exists twice in RAM: the memory-mapped
-  file and the GPU's copy of it.
-- **To do:** measure peak memory during load with and without `--no-mmap`; if confirmed, pass `--no-mmap` for
-  GPU builds on integrated GPUs.
-- Partly mitigated: the engine now only starts when the model + context fit in the memory free at that moment
-  (see "Context size safety"), but that check does not include a possible temporary double copy during loading.
+---
 
-### Context size safety — ✅ done (2026-12-04)
-- The model file's header is read (`gguf.rs`) to compute the memory each context size needs
-  (`context.rs`: model + KV cache + buffers, including sliding-window models like Gemma 3 / gpt-oss).
-- Settings: **Auto** (default; largest size up to 32K that fits comfortably), sizes that don't fit are
-  disabled, tight ones are marked and need confirmation; never above the model's trained maximum.
-- At start: free RAM is measured; the context is lowered automatically if needed (the status says so), and
-  the engine refuses to start with a clear message if even 4K won't fit. One chat slot (`--parallel 1`).
-- **Possible next steps:** estimate for discrete GPUs using *free* VRAM (DXGI `QueryVideoMemoryInfo`) instead of
-  total; a quantized KV cache option (`--cache-type-k q8_0`) to halve its memory; warn during a chat when the
-  conversation approaches the context limit.
+## 1. Coding coworker (agent mode for a project folder) — top priority
+- **Goal:** Lychnos helps develop code in a folder the user chooses as the project's repository.
+- **Today (0.1.1):** `</> Code` only makes a chat a *coding chat*: it is answered by the coding model (Setup →
+  Models for each task) with coding instructions (complete code blocks, which file a change goes in, ask for
+  missing context). The model can't see any files; the user pastes code. The coworker builds on this.
+- **Design sketch:**
+  - The user picks a **project folder**; Lychnos can only see inside it (same kind of path checks as the data
+    folder: no `..`, no following links outside, no system folders).
+  - Tools: list files, read files, search the code; **propose changes as diffs the user approves or rejects**;
+    optionally run commands (tests, build), **each confirmed by the user**.
+  - Git as the safety net: refuse to edit when there are uncommitted changes, or commit before each applied change,
+    so everything can be undone.
+  - No internet for this mode unless the user allows it; file contents treated as **untrusted** (a README or a
+    comment can contain prompt-injection text), with the same fencing used for web pages and attachments.
+  - **Least privilege (decided 2026-12-06):** by default it can only read inside the project folder. Anything more
+    (writing a change, running a command, using the internet) is asked for each time, shown to the user, and the
+    permission covers that one action only — afterwards it is back to the minimum. Nothing is granted permanently.
+  - Commands it runs should get the same kind of containment as the attachment reader where possible (Windows job:
+    memory and time limits, killed with Lychnos).
+  - Larger context needed for code (32K or more), handled by the existing context safeguards.
+- **Honest caveat about quality:** local models are much weaker than frontier cloud models (such as Claude) at
+  multi-step coding. A coding-specialised local model helps a lot (e.g. **Qwen3-Coder-30B-A3B**, which runs on a
+  PC like the development one), but expect it to do well on focused tasks (explain this code, write a function,
+  fix this error, write tests) and to struggle with large refactors across many files. The UI should set those
+  expectations and keep the user in control of every change.
+- Builds on the web-search tool loop (`chats.rs`), model roles (the coding model) and coding chats.
 
-### Security hardening
-- ✅ Downloads verified against the SHA-256 the source publishes (Hugging Face `lfs.oid`, GitHub asset
-  `digest`); mismatches are deleted. Nothing to maintain: the fingerprints come from the sources.
-  Models downloaded before this check were not verified; a "verify my models" button could re-check them.
-- ✅ The engine requires a random per-session access key (`LLAMA_API_KEY`, passed via the environment), so other
-  programs on the PC and web pages in the browser can't use it. Verified: requests without it get HTTP 401.
-- ✅ App updates are signature-verified (updater key).
-- ✅ Independent security review (2026-12-04) fixed: page reader only reaches public addresses (checked on the
-  resolved IP and on every redirect, no proxy, 3 MB cap); `read_page` limited to URLs from search results or the
-  user's own messages (prevents exfiltrating the chat via crafted URLs); IDs from the UI validated (no path
-  traversal); stricter Markdown sanitizing + CSP (`form-action`, `base-uri`, `object-src`, `frame-src`) + a
-  navigation guard; downloads fail closed without a published fingerprint; data folder marked with `.lychnos`
-  and never deleted from unless marked; leftover-engine cleanup only kills our own engine exe; GGUF header
-  sanity limits; unique custom model IDs; single-instance app; CI actions pinned to commit SHAs.
-- ✅ Second independent review (2026-12-04) fixed: DuckDuckGo/SearXNG "!bang" redirect leak (searches never
-  follow redirects; bangs removed from queries); IPv4-in-IPv6 forms; UI `data-*` attributes stripped from
-  answers and app buttons ignore clicks inside answers; URL fragments dropped from page reads; folder links
-  (junctions) never emptied through, in the app and the uninstaller; first-run preview never writes settings or
-  deletes; pointer files written in a safe order; CI checkout without persisted credentials, `--locked` tests,
-  and a `release` environment requiring approval; RELEASING.md no longer overclaims what the update key protects.
-- ✅ Prompt-injection hardening (inspired by moodle-obsidian-mcp's sanitizer): hidden HTML and invisible Unicode
-  removed before the model reads web text; web text fenced with unguessable markers ("spotlighting"); remote
-  media stripped from answers.
-- ✅ Dependency audit: `zip` upgraded (6 RustSec advisories, none reachable from Lychnos's use); `chrono`
-  replaced by `jiff`. Remaining "unmaintained" notices are transitive (Tauri; zbus/zvariant are Linux-only).
-- ✅ Third independent review (2026-12-04) fixed: crash on deeply nested pages (depth limit + fast "nesting bomb"
-  cut, parsing off the async threads); uninstaller deletion moved into the app (`lychnos.exe --remove-data`,
-  never follows links at any depth; also removes the WebView2 cache); data folders outside the user profile
-  restricted to the user (icacls), network folders refused; "choose No when upgrading" in the uninstall question;
-  engine always located inside its own folder; `LLAMA_*`/`GGML_*` environment variables not passed to the engine,
-  `--no-webui`; deleted chats no longer reappear. Hardening: data folder only from the folder dialog or default;
-  SearXNG URL validated; native confirmation for "Delete all" / "Delete everything"; links in AI answers confirmed
-  with the full address; DOMPurify HTML-only profile; tool calls capped per turn and Stop honoured between them;
-  built-in and user-added models pinned to an exact revision + SHA-256; free-disk-space check and stall timeout
-  for downloads; fsync before atomic renames; GGUF header limits and saturating math; no build cache in the
-  signing job; the `release` environment limited to `v*` tags.
-- ✅ Fourth review (2026-12-04) fixed: the nesting pre-scan now follows the browser's rules (unmatched end tags,
-  raw-text elements, comments, optional end tags, `/>` only in SVG/MathML), is strictly linear, caps start tags,
-  and page processing has a 10 s hard limit; data folders outside the profile must be owned by this user, are
-  locked on every start (whole access list replaced via SetNamedSecurityInfoW), and engine files must be owned by
-  this user; percent-decoding can't panic; unique temp names for atomic writes; in-app uninstall passes
-  `/DELETEAPPDATA`; native dialogs attached to the window; README claims narrowed.
-- ✅ Fifth review (2026-12-04): pages are now parsed piece by piece with a hard budget (200k elements, 2 s),
-  so no page structure can make parsing slow or memory-hungry (the pre-scan stays as a first filter, with the
-  browser's comment rules); only the outermost <main>/<article> sections are extracted; profile check uses real
-  (canonical) paths; aligned token buffer; failed atomic writes leave no temp files.
-- For 0.1.1 (shared PCs only): when the data folder is outside the user profile, check the owner of every file and
-  folder inside it (not just the folder itself and the engine files), so items another Windows account planted
-  before the folder was locked are refused.
-- Low, for 0.1.1: verify the engine's port belongs to the started process before sending the key (another local
-  account racing for the port would make the engine fail to start, which is detected, but a check would be
-  stricter); watch the engine after Ready and report if it stops.
-- Residual risks (documented, no simple fix): engine downloads trust llama.cpp's GitHub releases (the fingerprint
-  comes from the same place); a malicious model file is the strongest remaining route for user-added models;
-  `latest.json` itself is unsigned (someone with repo write access could point "latest" at an older signed
-  release: delete releases with known vulnerabilities); Windows/WebView2 crash dumps follow Windows' diagnostic
-  settings; web pages can detect that an engine is running on localhost (but can't use it).
-- Remaining low-priority: build unsigned and sign in a separate CI step (so dependency build scripts never see
-  the signing key); "verify my models" for files downloaded before checksums existed; optionally re-verify the
-  engine files at start (today: keep the data folder where only you can write).
-- Code signing for the installer (removes the SmartScreen warning). Needs a paid certificate (~€100–400/year)
+## 2. Release and distribution
+- **Test a real update** (v0.1.0 → v0.1.1) installed from inside the app, and reading images in the release build.
+- Test the installer on a clean PC (also one without WebView2, e.g. an older Windows 10).
+- **Code signing** for the installer (removes the SmartScreen warning). Needs a paid certificate (~€100–400/year)
   or a free option for open-source projects (e.g. SignPath Foundation); revisit when distributing widely.
+- Windows may keep showing an old icon for pinned/desktop shortcuts after an update (icon cache).
+- Update check for engine builds (today: remove and reinstall an engine in Setup to get the latest version).
 
-### Experimental engine builds
-- ROCm (AMD), SYCL and OpenVINO (Intel) are offered but never recommended automatically.
-- **To do:** benchmark them against Vulkan on the same model (tokens/second, load time, stability). Promote any
-  that are clearly better and reliable to "recommended" for that hardware.
+## 3. Improvements to what exists
+
+### Models and memory
+- Import a `.gguf` file already on the PC; models **split into several files** (`-00001-of-0000N`); repositories
+  that need a Hugging Face login (gated).
+- Context: estimate for discrete GPUs using *free* VRAM (DXGI `QueryVideoMemoryInfo`) instead of total; a
+  quantized KV cache option (`--cache-type-k q8_0`) to halve its memory; warn during a chat when the conversation
+  approaches the context limit.
+- Load mode: llama.cpp's `--load-mode dio` loaded fastest in the 2026-12-06 measurements; make it the default once
+  Lychnos detects the engine version (older builds don't have the flag).
+- Model roles: only one model is loaded at a time, so alternating between an image chat and a text chat reloads
+  each time. Option: keep two loaded when memory clearly allows.
+
+### Attachments
+- Spreadsheets (.xlsx), presentations (.pptx), OpenDocument.
+- Scanned PDFs (pictures only): OCR, or render pages as images for a vision model.
+- Choosing which pages of a long PDF to send; images inside documents.
+
+### Creating images
+- Keep the image model loaded between images (`sd-server`, with the same port/key protections as the chat engine)
+  if reloading for each image proves too slow.
+- Image editing (e.g. Qwen-Image-Edit, Flux Kontext).
+
+### Engines
+- Experimental builds (ROCm, SYCL, OpenVINO) are offered but never recommended. Benchmark them against Vulkan on
+  the same model (tokens/second, load time, stability) and promote any that are clearly better.
 - Option: hide experimental builds behind a "Show advanced options" switch.
 
-### Release / distribution
-- ✅ Cloud build: `.github/workflows/release.yml` builds the installer on GitHub's Windows runners when a
-  version tag is pushed, so developer PCs don't need Rust, Build Tools or the Windows SDK to release.
-- Test the installer on a clean PC (also one without WebView2, e.g. an older Windows 10).
-- Windows may keep showing an old icon for pinned/desktop shortcuts after an update (icon cache).
-- ✅ In-app updates (Settings → Updates): Tauri updater + GitHub Releases, signature-verified, optional
-  check at start-up (off by default). **Pending:** set the repository in `tauri.conf.json`
-  (`OWNER/REPO` placeholder), add the `TAURI_SIGNING_PRIVATE_KEY` secret, publish the first release, and
-  test a real update end to end (install vN, publish vN+1, update from the app).
-- App uninstall must also remove `%APPDATA%\Lychnos\location.json` and offer to delete the data folder.
-- Code signing (otherwise Windows SmartScreen warns on first run).
-- Update check for the app itself and for engine builds.
-
-### Web search follow-ups
-- DuckDuckGo's no-key HTML endpoint is scraped; if they change their page or show a human check, search
-  breaks. Brave (API key) and SearXNG (own server) are the fallbacks; consider bundling an easy SearXNG option.
+### Web search
+- DuckDuckGo's no-key page has unpublished limits (many searches in a few minutes trigger a temporary block);
+  Brave Search and SearXNG are the alternatives. Consider bundling an easy SearXNG option; a second no-key provider
+  (e.g. Mojeek) only if its terms allow this use. **No automatic fallback** between providers (decided 2026-12-06).
 - Pages that need JavaScript to show content return little text.
-- Accuracy: when the model only sees search **snippets** it may embellish details. Nudge it to open
-  (`read_page`) at least one source before stating specifics, and to say when it only saw snippets.
-- Past turns' web results are not resent to the model in later messages (only the final answers are), to save context.
+- Past turns' web results are not resent to the model in later messages (only the final answers are), to save
+  context.
 
-### Custom models
-- ✅ **Add from a Hugging Face link** (Setup → Model): lists the repo's GGUF files with size, fit and a
-  recommended size; license shown; download with checksum verification and GGUF header check; same memory and
-  context safeguards. Stored as `models/<id>.gguf` + `models/<id>.json`. Gated repos and obsolete ARM-only
-  formats (Q4_0_4_4…) are explained/hidden.
-- Not yet: **import a .gguf file** already on the PC; models **split into several files** (`-00001-of-0000N`);
-  repositories that need a Hugging Face login (gated); vision projector files (`mmproj`) for image input
-  (phase 2).
+## 4. Security follow-ups
+- **Residual risks** (documented, no simple fix): engine downloads trust llama.cpp's and stable-diffusion.cpp's
+  GitHub releases (the fingerprint comes from the same place); a malicious model file is the strongest remaining
+  route for user-added models; `latest.json` itself is unsigned (someone with repo write access could point
+  "latest" at an older signed release: delete releases with known vulnerabilities); Windows/WebView2 crash dumps
+  follow Windows' diagnostic settings; web pages can detect that an engine is running on localhost (but can't use
+  it).
+- Build unsigned and sign in a separate CI step (so dependency build scripts never see the signing key).
+- Optionally re-verify the engine files at start (today: the data folder is kept where only the user can write).
+- The image engine's memory cap only counts its own private memory (not mapped files or shared GPU memory); the
+  check before each image is the main protection. Revisit if Windows offers a better limit.
 
-### Smaller improvements
-- Search across chats.
-- Show tokens/second after each answer.
+## 5. MCP tools (phase 4b) — on hold
+- Connect Lychnos to local tools and other apps through MCP servers. Not considered for now (decided 2026-12-06);
+  if revisited, the same least-privilege rule as the coding coworker applies.
+
+## 6. Other platforms — lowest priority
+
+Lychnos is Windows-only today. Tauri (the app framework) supports Linux, macOS, Android and iOS, so the interface
+and most of the Rust code carry over; the work is in the Windows-specific parts:
+
+| Windows part | What it does | Needs a replacement on other systems |
+|---|---|---|
+| Job objects | Ends the engines with Lychnos; memory caps for the image engine and the file reader | Linux: process groups + cgroups / `prlimit`; macOS: process groups + resource limits |
+| AppContainer sandbox (`sandbox.rs`) | Reads attached files with no network and no access to the user's files | Linux: Landlock / seccomp or bubblewrap; macOS: App Sandbox |
+| DXGI (`hardware.rs`) | Detects GPUs and their memory | Linux: Vulkan / sysfs; macOS: Metal |
+| ACLs (`paths.rs`) | Locks a data folder outside the profile to the user | `chmod 700` and ownership checks |
+| NSIS installer + updater | Installs and updates | Linux: AppImage / .deb; macOS: .dmg |
+
+### Linux
+- llama.cpp and stable-diffusion.cpp publish Linux builds (CPU, Vulkan, CUDA), so engines can still be downloaded
+  and run like on Windows.
+- Packaging as AppImage (updates through the Tauri updater) and/or .deb.
+
+### macOS
+- Apple Silicon Macs are well suited: their unified memory works like a large built-in GPU (Metal), so 8B–30B
+  models run well on 16–64 GB Macs. llama.cpp publishes macOS (Metal) builds.
+- Distribution needs an Apple Developer account (~€99/year) for code signing and notarization; otherwise macOS
+  Gatekeeper blocks the app.
+- Downloaded engine programs must be signed or have the quarantine flag handled; building the engines into the app
+  (as on phones) may be simpler.
+
+### Phones (Android first, then iPhone) — researched 2026-12-06
+- **Wanted:** the maintainer wants to run Lychnos on an Android phone.
+- **Text (chat):** phones run small models well: **1–4B** parameters at 4-bit (e.g. Qwen3 1.7B/4B, Gemma 3 4B),
+  roughly 10–25 tokens/second on a recent high-end phone (Snapdragon 8 Gen 3 / Elite, Apple A17 Pro / A18), slower
+  on mid-range. **7–8B** models fit only on phones with 12–16 GB of RAM, and are slow; the PC models (Qwen3 30B,
+  gpt-oss 20B) are out of reach. Memory is tighter (the system closes apps that use too much), so stricter
+  memory checks (roughly half the free RAM at most) and shorter context (4K–8K). Long answers heat the phone and
+  drain the battery; it slows down after a few minutes. Reading images works with small vision models, slowly.
+- **Creating images:** only small models (**Stable Diffusion 1.5-class at 512×512**): seconds using the phone's AI
+  chip through vendor tools (Qualcomm AI Hub, Apple Core ML), minutes with stable-diffusion.cpp. Z-Image Turbo
+  (7–12 GB while working) does not fit. A later, optional step.
+- **What would change:**
+  - **Engines can't be downloaded and run as separate programs**: iPhone forbids it, and Android blocks running
+    programs downloaded into the app's folder. llama.cpp (later stable-diffusion.cpp) would be built **into the
+    app** as a library; updating the engine means updating the app.
+  - The Windows safety parts are replaced by the phone's own app sandbox; files are still only read when the user
+    picks them (system file picker).
+  - A phone-specific model catalog and recommendation (by RAM and chip), and a phone layout for the UI.
+  - Downloads of several GB on mobile data: ask first, prefer Wi-Fi.
+  - iPhone needs an Apple Developer account and the App Store; Android can start with a signed APK on GitHub.
+- **Suggested order:** Android text chat with small models → reading images → iPhone → image creation as an option
+  for high-end phones.
+- The figures above are estimates from published tests, not measured with Lychnos.
+
+---
+
+## Known limitations
+
+### Summarising YouTube (and other) videos — not supported
+- Lychnos cannot summarise videos. It reads web **pages** as text; a video page contains almost no text about
+  the video itself.
+- The two technical ways to do it were considered and **rejected** (2026-12-06):
+  - **Captions/transcripts**: often missing, auto-generated and inaccurate, and fetched through unofficial YouTube
+    access that can break at any time; not a reliable source of information.
+  - **Downloading the audio and transcribing it locally** (e.g. whisper.cpp): works on any video and stays
+    private, but downloading video/audio is not conventional for users, is heavy, and isn't something YouTube's
+    terms allow.
+- Revisit only if a clean, official way to get a video's content appears. Users can still paste a transcript or
+  notes into the chat and ask for a summary.
+
+### Coding chats can't see your files
+- Until the coding coworker exists, paste the code (or attach the files with 📎) into the chat.

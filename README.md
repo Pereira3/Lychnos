@@ -19,7 +19,7 @@ searches for answers, and it does so on your own machine, depending on no one.
 
 - Windows 10 or 11, 64-bit. No administrator rights needed.
 - At least 16 GB of RAM recommended (8 GB works with the smallest model).
-- Free disk space for the model you choose: 3–20 GB.
+- Free disk space for the model you choose: 3–20 GB (about 7 GB more if you also want to create images).
 - Internet only during setup (to download the AI engine and a model). After that Lychnos works offline.
 - A graphics card is optional. NVIDIA, AMD and Intel GPUs (including built-in ones) are used when present.
 
@@ -45,22 +45,69 @@ Windows 10; the installer adds it only if it is missing.
 1. **Choose the data folder.** The default (`%LOCALAPPDATA%\LychnosData`) is fine for most people. If you pick
    another place, Lychnos creates its own `LychnosData` folder inside it. Avoid OneDrive or other synced
    folders, or your chats would be uploaded to the cloud.
-2. **Setup → AI engine:** click **Install recommended**. Lychnos detects your hardware and picks the right
-   build: CUDA for NVIDIA cards, Vulkan for AMD and Intel graphics, CPU otherwise. If that build does not work
-   on your PC, it tries the next best one automatically.
-3. **Setup → Model:** pick a model and click **Download**. The colored dot shows how well it fits your PC
+2. **Setup → AI engines → Text engine:** click **Install recommended**. Lychnos detects your hardware and picks
+   the right build: CUDA for NVIDIA cards, Vulkan for AMD and Intel graphics, CPU otherwise. If that build does not
+   work on your PC, it tries the next best one automatically.
+3. **Setup → Models:** pick a model and click **Download**. The colored dot shows how well it fits your PC
    (green = fits, amber = tight, red = too big) and one is marked **Recommended**. Downloads can be cancelled
    and resume where they stopped.
 4. The AI starts by itself. The chat unlocks only when the model is loaded **and** has answered a test question.
 
 ### Everyday use
 
-- **Chat:** type and press Enter (Shift+Enter for a new line). **Stop** interrupts an answer.
-- **Chats list:** rename ✎, export as Markdown ⤓, delete ✕.
+- **Chat:** type and press Enter (Shift+Enter for a new line). The red **Stop** button interrupts an answer.
+  Under the message box (a button that is on is coloured):
+  - **📎 Attach**: add files or images (see below). You can also drop files on the window or paste a screenshot.
+  - **</> Code**: makes this chat a coding chat, answered by your coding model (see *Models for each task*). It
+    can't see your project's files: paste or attach the code you're asking about.
+  - **🎨 Image**: your message becomes the description of a picture to create (see *Creating images*).
+  - **🌐 Web**: lets the AI search the internet (see *Web search*).
+- **Chats list:** search across all chats, rename ✎, export as Markdown ⤓, delete ✕.
 - **Start / Stop** (top right): the AI uses a lot of memory while running; stop it to free memory.
   Your chats and models are kept.
-- **Setup:** switch engine or model, download more models, delete the ones you don't use.
+- **Setup:** choose the model for each task, install engines, download or delete models (**Verify** re-checks a
+  downloaded model's file).
 - **Settings:** data folders with their size (**Open** / **Delete all**), web search, context size, autostart.
+
+### Models for each task
+
+**Setup → Models for each task** chooses which model answers what:
+
+| Task | Used for |
+|---|---|
+| **Chat** | Ordinary chats |
+| **Coding** | Chats with **</> Code** on (unset = the chat model) |
+| **Reading images** | Chats with images (unset = the chat model, if it can see images) |
+| **Creating images** | Messages sent with **🎨 Image** on |
+
+Each task shows the best model for your PC, with a button to use or download it. Usually only one model fits in
+memory, so when a chat needs a different one Lychnos loads it first (a few seconds to a minute) and says so in the
+chat. In **Setup → Models**, each model card says what it is best at, and the buttons above the list filter by task.
+
+### Attaching files and images
+
+Up to 10 files per message: text and code files, PDF, Word (.docx), and images (PNG, JPEG, GIF, WebP, BMP).
+- Images need a model that can read images (Setup → Models for each task → **Reading images**).
+- Documents are turned into text; scanned PDFs (pictures only) can't be read, attach the pages as images instead.
+- Lychnos keeps only what it read, in the chat's own folder: images are resized and saved again (which removes
+  hidden data such as a photo's location), documents are kept as text. Deleting the chat deletes them.
+- Files are **only read, never run**, by an isolated helper with no network and no access to your files (see
+  *Security notes*). Text inside a file can still try to mislead the AI, so be careful with files from unknown
+  sources.
+
+### Creating images (optional)
+
+1. **Setup → AI engines → Image engine:** click **Install recommended** (a separate engine, stable-diffusion.cpp).
+2. **Setup → Models:** download an image model (filter **Creating images**). **Z-Image Turbo** gives the best
+   pictures; **Stable Diffusion 1.5** is small, for PCs with little memory.
+3. In a chat, turn on **🎨 Image**, choose **Square**, **Wide** or **Tall**, describe the picture and press Send.
+   Progress shows each step; **Stop** cancels. Click a created image to open it in your image viewer.
+
+Creating an image needs a lot of memory, so the chat model is unloaded first (turning 🎨 Image off loads it again).
+Before each image Lychnos checks the memory that is free: if the full size doesn't fit it makes a smaller image
+(and says so), and if even that doesn't fit it refuses rather than slow your PC down. Expect about 1–2 minutes per
+image on a built-in GPU, less with a graphics card, longer on CPU only. Each image model has its own license, shown
+in Setup.
 
 ### Using another model (from Hugging Face)
 
@@ -69,7 +116,7 @@ Besides the built-in list, you can add almost any model published in **GGUF** fo
 1. Find the model on [huggingface.co](https://huggingface.co). Look for repositories whose name ends in
    **GGUF** (publishers such as *bartowski*, *unsloth* or *ggml-org* convert most popular models).
 2. Copy the page's link, e.g. `https://huggingface.co/bartowski/Llama-3.2-3B-Instruct-GGUF`.
-3. **Setup → Model → Add another model from Hugging Face**: paste it and click **Look up**.
+3. **Setup → Models → Add another text model from Hugging Face**: paste it and click **Look up**.
 4. Lychnos lists the available sizes with how well each fits your PC and marks one **Recommended**
    (usually *Q4_K_M*, a good balance of quality and size). Click **Add & download**.
 
@@ -130,7 +177,7 @@ happens if Lychnos crashes or is ended from Task Manager.
 
 | When | To whom | What they can see |
 |---|---|---|
-| Installing an engine (you click) | GitHub (llama.cpp releases) | Your IP address and which build you downloaded |
+| Installing an engine (you click) | GitHub (llama.cpp or stable-diffusion.cpp releases) | Your IP address and which build you downloaded |
 | Downloading or adding a model (you click) | Hugging Face | Your IP address and which model you looked up or downloaded |
 | Web search, only when **🌐 Web** is on | The search provider (DuckDuckGo by default) | The **search words** the AI chose, and your IP address |
 | The AI opens a page, only when **🌐 Web** is on | That website | Your IP address and that you visited the page, like a normal browser visit |
@@ -172,7 +219,8 @@ Things to be aware of with web search on:
 - The AI engine only listens on `127.0.0.1` (this PC) on a random port; other computers cannot reach it.
   It also requires a random access key that changes every time it starts and that only Lychnos knows, so
   other programs on the PC, or a website open in your browser, cannot use it.
-- Downloads use HTTPS from the official sources (GitHub releases of llama.cpp, Hugging Face), and every engine
+- Downloads use HTTPS from the official sources (GitHub releases of llama.cpp and stable-diffusion.cpp, Hugging
+  Face), and every engine
   and model file is checked against the SHA-256 fingerprint the source publishes; a file without a published
   fingerprint is not used at all. A damaged or altered file is deleted.
 - The AI engine's program files are kept in your data folder (`engines\`) and run from there. The default data
@@ -180,8 +228,17 @@ Things to be aware of with web search on:
   `D:\`), Lychnos locks it to your Windows account every time it starts, refuses a folder that another account
   created, and only runs engine files your account owns, so other accounts on the PC can't read your chats or
   slip in their own program. Network folders are refused.
-- The engine ignores any `LLAMA_*` / `GGML_*` settings made on the PC for other llama.cpp programs, so they can't
-  silently reconfigure it.
+- The engines ignore any `LLAMA_*` / `GGML_*` / `SD_*` settings made on the PC for other llama.cpp or
+  stable-diffusion.cpp programs, so they can't silently reconfigure them.
+- **Attached files** (PDF, Word, images) are opened only by a separate helper running in a Windows sandbox
+  (AppContainer) with no network, no access to your files and no permission to start programs, plus time and
+  memory limits. A malformed or hostile file can't reach your data or crash Lychnos. If the sandbox can't be
+  created, these files are refused (plain text files still work). Document text is shown to the AI as untrusted,
+  like web pages.
+- **Creating images** runs the image engine as a separate program that makes one picture and exits: no network
+  port, the description passed in a file (not on the command line), a memory limit, and it is ended by Windows if
+  Lychnos closes or crashes. Created images are saved again by the sandboxed helper, which drops the hidden text
+  (including your description) that the engine writes into the file.
 - Models are `.gguf` data files, not programs, and are checked before use. The built-in models are pinned to an
   exact version and fingerprint, and models you add are pinned when you add them. Like any file format, though,
   a deliberately malformed model could target bugs in the engine that reads it: add models only from publishers
@@ -207,12 +264,12 @@ Everything is inside the data folder, one subfolder per type. Each can be opened
 
 ```
 LychnosData\
-  chats\      one folder per chat: chat.json (+ chat.md when exported)
-  images\     generated images (planned)
-  uploads\    files given to the AI (planned)
-  models\     downloaded models (.gguf)
-  engines\    AI engine builds (llama.cpp)
-  logs\       engine.log: the engine's technical log (stays on this PC; detail depends on the llama.cpp version)
+  chats\      one folder per chat: chat.json (+ chat.md when exported), files\ (attachments and created images)
+  images\     temporary work folders while an image is being created (removed afterwards)
+  uploads\    attachments waiting to be sent
+  models\     downloaded models (.gguf); models\images\ for image models
+  engines\    AI engine builds (llama.cpp, stable-diffusion.cpp)
+  logs\       engine.log, image-engine.log: the engines' technical logs (stay on this PC)
   settings.json
   .lychnos    marks this as Lychnos's data folder (nothing is ever deleted from an unmarked folder)
 ```
@@ -237,7 +294,8 @@ This folder is the **source code**. People who just want to use Lychnos only nee
 
 Engine install and recommendation, model download (built-in list or any Hugging Face GGUF link), memory and
 context safeguards, start/stop, streaming chat with saved history, optional web search with prompt-injection
-defences, signed in-app updates. See [ROADMAP.md](ROADMAP.md) for what's next and the open items.
+defences, attachments read in a sandbox, a model per task, image creation, signed in-app updates.
+See [ROADMAP.md](ROADMAP.md) for what's next and [docs/HISTORY.md](docs/HISTORY.md) for what was built and why.
 
 ### Building
 
@@ -285,7 +343,7 @@ src-tauri/
   src/
     lib.rs             app state, the commands the UI calls, updates
     hardware.rs        CPU / RAM / GPU detection (DXGI)
-    engine.rs          engine builds, recommendation, install from llama.cpp releases
+    engine.rs          engine builds (llama.cpp, stable-diffusion.cpp), recommendation, install from releases
     models.rs          model catalog (built-in + added by the user), fit rules, downloads
     hf.rs              "add a model from a Hugging Face link": parse link, list GGUF files, fit
     gguf.rs            reads a model file's header (layers, context limit, …)
@@ -293,11 +351,15 @@ src-tauri/
     context.rs         context-size memory estimates and start-up memory safeguards
     server.rs          runs llama-server in the background; Stopped → Loading → Testing → Ready
     chats.rs           chat files, streaming answers, tool-use loop
+    attach.rs          attachments: reading files and images in the isolated helper
+    sandbox.rs         the Windows AppContainer sandbox the helper runs in
+    images.rs          image models, memory plan and running the image engine
     web.rs             web search providers and page reading
     download.rs        resumable downloads with progress
     paths.rs           data folder layout, .lychnos marker, safe deletion
     settings.rs        settings.json
   resources/models.json  model catalog (edit to add models)
+  resources/image_models.json  image model catalog
   icons/draw-lantern.ps1 draws the app icon
   windows/hooks.nsh    uninstaller question: keep or delete the user's data
   tauri.conf.json      app config (incl. updater public key and release URL)
@@ -313,5 +375,5 @@ Lychnos is free software under the [MIT License](LICENSE): anyone may use, copy,
 commercially, as long as the copyright notice is kept. It comes with no warranty.
 
 It builds on open-source projects listed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md): Tauri, llama.cpp
-(downloaded at runtime), marked and DOMPurify. AI models are downloaded from Hugging Face and each has its own
+and stable-diffusion.cpp (downloaded at runtime), marked and DOMPurify. AI models are downloaded from Hugging Face and each has its own
 license, shown in the Setup tab (for example, Gemma models use Google's Gemma Terms of Use).

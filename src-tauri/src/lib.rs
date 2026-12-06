@@ -1,3 +1,4 @@
+mod attach;
 mod chats;
 mod context;
 mod download;
@@ -5,10 +6,13 @@ mod engine;
 mod gguf;
 mod hardware;
 mod hf;
+mod images;
 mod models;
 mod paths;
 mod server;
 mod settings;
+#[cfg(windows)]
+mod sandbox;
 mod untrusted;
 mod web;
 
@@ -19,7 +23,7 @@ use std::sync::{Arc, Mutex, RwLock};
 
 use serde::Serialize;
 use tauri::ipc::Channel;
-use tauri::{AppHandle, Manager, RunEvent, State};
+use tauri::{AppHandle, Emitter, Manager, RunEvent, State};
 use tauri_plugin_dialog::DialogExt;
 use tauri_plugin_opener::OpenerExt;
 use tauri_plugin_updater::UpdaterExt;
@@ -118,6 +122,9 @@ fn activate_root(state: &AppState, root: PathBuf) -> anyhow::Result<()> {
     // A preview window may run next to the normal app on the same data: never stop its engine.
     if !paths::is_preview() {
         server::kill_leftover(&p);
+        // Attachments added but never sent last time (they may hold extracted text).
+        attach::clear_pending(&p);
+        images::clear_work(&p);
     }
     *state.settings.lock().unwrap() = Settings::load(&p);
     *state.paths.write().unwrap() = Some(p);
@@ -126,6 +133,7 @@ fn activate_root(state: &AppState, root: PathBuf) -> anyhow::Result<()> {
 
 #[tauri::command]
 async fn set_root(app: AppHandle, state: State<'_, AppState>, path: String) -> Res<()> {
+    not_while_generating(&state)?;
     // Only the default folder, or the LychnosData folder inside one the user just picked in the
     // folder dialog (never an arbitrary path, e.g. a network share).
     let wanted = PathBuf::from(&path);
@@ -170,6 +178,8 @@ async fn uninstall_everything(app: AppHandle, state: State<'_, AppState>) -> Res
 
     let root_removed = paths::remove_all_data(&paths).map_err(err)?;
     paths::remove_config();
+    #[cfg(windows)]
+    sandbox::remove_profile();
     *state.paths.write().unwrap() = None;
 
     let uninstaller = paths::program_dir().map(|d| d.join("uninstall.exe")).filter(|p| p.exists());
@@ -206,6 +216,22 @@ struct EngineView {
 struct ModelView {
     model: models::CatalogModel,
     installed: bool,
+    /// Its vision add-on is downloaded, so it can see images.
+    vision: bool,
+    partial_bytes: u64,
+    busy: bool,
+    fit: models::Fit,
+    fit_note: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ImageModelView {
+    model: images::ImageModel,
+    installed: bool,
+    download_gb: f64,
+    /// Memory needed with this PC's image engine (GB).
+    need_gb: f64,
     partial_bytes: u64,
     busy: bool,
     fit: models::Fit,
@@ -218,8 +244,16 @@ struct Overview {
     hardware: Hardware,
     engine_recommendation: engine::Recommendation,
     engines: Vec<EngineView>,
+    /// Creating images (phase 3): its own engine and models.
+    image_engine_recommendation: engine::Recommendation,
+    image_engines: Vec<EngineView>,
+    image_models: Vec<ImageModelView>,
+    recommended_image: Option<String>,
     models: Vec<ModelView>,
     recommended_model: Option<String>,
+    /// Model roles: the best model for coding chats and for reading images on this PC.
+    recommended_coding: Option<String>,
+    recommended_vision: Option<String>,
     settings: Settings,
     status: server::Status,
 }
@@ -232,12 +266,34 @@ fn overview(state: State<AppState>) -> Res<Overview> {
     let rec = engine::recommend(hw);
     let build = fit_build(&state);
 
-    let engines = engine::BUILDS
-        .iter()
-        .map(|b| EngineView {
-            build: b.clone(),
-            installed: engine::installed(&paths, b.id),
-            busy: state.is_running(&format!("engine:{}", b.id)),
+    let engine_views = |kind: engine::Kind| -> Vec<EngineView> {
+        engine::BUILDS
+            .iter()
+            .filter(|b| b.kind == kind)
+            .map(|b| EngineView {
+                build: b.clone(),
+                installed: engine::installed(&paths, b.id),
+                busy: state.is_running(&format!("engine:{}", b.id)),
+            })
+            .collect()
+    };
+    let engines = engine_views(engine::Kind::Chat);
+    let image_build = image_fit_build(&state);
+    let image_models = images::catalog()
+        .into_iter()
+        .map(|m| {
+            let need_gb = m.need_for(hw, image_build);
+            let (fit, fit_note) = models::fit(need_gb, hw, image_build);
+            ImageModelView {
+                need_gb,
+                installed: images::is_installed(&paths, &m),
+                download_gb: m.download_gb(),
+                partial_bytes: images::partial_bytes(&paths, &m),
+                busy: state.is_running(&format!("image-model:{}", m.id)),
+                fit,
+                fit_note,
+                model: m,
+            }
         })
         .collect();
     let models = models::all(&paths)
@@ -246,6 +302,7 @@ fn overview(state: State<AppState>) -> Res<Overview> {
             let (fit, fit_note) = models::fit(m.need_gb, hw, build);
             ModelView {
                 installed: models::is_installed(&paths, &m.id),
+                vision: models::has_vision(&paths, &m),
                 partial_bytes: models::partial_bytes(&paths, &m.id),
                 busy: state.is_running(&format!("model:{}", m.id)),
                 fit,
@@ -256,13 +313,25 @@ fn overview(state: State<AppState>) -> Res<Overview> {
         .collect();
     Ok(Overview {
         hardware: hw.clone(),
-        recommended_model: models::recommend(hw, build),
+        recommended_model: models::recommend(models::Role::Chat, hw, build),
+        recommended_coding: models::recommend(models::Role::Coding, hw, build),
+        recommended_vision: models::recommend(models::Role::Vision, hw, build),
         engine_recommendation: rec,
         engines,
+        image_engine_recommendation: engine::recommend_image(hw),
+        image_engines: engine_views(engine::Kind::Image),
+        image_models,
+        recommended_image: images::recommend(hw, image_build),
         models,
         settings,
         status: state.server.status(),
     })
+}
+
+/// The image engine build used to judge whether image models fit.
+fn image_fit_build(state: &AppState) -> Option<&'static engine::Build> {
+    let rec = engine::recommend_image(&state.hardware).build;
+    engine::find(state.settings().image_engine.as_deref().unwrap_or(&rec))
 }
 
 /// The engine build used to judge whether models fit: the one in use, or the recommended one
@@ -288,7 +357,7 @@ async fn add_custom_model(state: State<'_, AppState>, repo: String, path: String
     let paths = state.paths()?;
     let found = hf::lookup(&state.http, &repo, &paths, &state.hardware, fit_build(&state)).await.map_err(err)?;
     let file = found.files.iter().find(|f| f.path == path).ok_or("That file is no longer in the repository.")?;
-    let model = hf::to_model(&found.repo, found.revision.as_deref(), found.license.as_deref(), file);
+    let model = hf::to_model(&found.repo, found.revision.as_deref(), found.license.as_deref(), file, found.mmproj.clone());
     models::save_custom(&paths, &model).map_err(err)?;
     Ok(model.id)
 }
@@ -303,7 +372,11 @@ async fn run_engine_install(app: &AppHandle, state: &AppState, id: &str) -> Res<
     state.end_task(&task);
     download::emit_end(app, &task, result.as_ref().err().map(|e| format!("{e:#}")));
     let info = result.map_err(err)?;
-    if state.settings().engine.is_none() {
+    let image = engine::find(id).is_some_and(|b| b.kind == engine::Kind::Image);
+    let s = state.settings();
+    if image && s.image_engine.is_none() {
+        state.update_settings(|s| s.image_engine = Some(id.into()))?;
+    } else if !image && s.engine.is_none() {
         state.update_settings(|s| s.engine = Some(id.into()))?;
     }
     Ok(info)
@@ -317,13 +390,18 @@ async fn install_engine(app: AppHandle, state: State<'_, AppState>, id: String) 
 /// Installs the recommended build; if it does not work on this PC, tries the fallbacks.
 /// Returns the id of the build that was installed.
 #[tauri::command]
-async fn install_recommended_engine(app: AppHandle, state: State<'_, AppState>) -> Res<String> {
-    let rec = engine::recommend(&state.hardware);
+async fn install_recommended_engine(app: AppHandle, state: State<'_, AppState>, image: Option<bool>) -> Res<String> {
+    let image = image.unwrap_or(false);
+    let rec = if image { engine::recommend_image(&state.hardware) } else { engine::recommend(&state.hardware) };
     let mut errors = Vec::new();
     for id in std::iter::once(&rec.build).chain(rec.fallbacks.iter()) {
         match run_engine_install(&app, &state, id).await {
             Ok(_) => {
-                state.update_settings(|s| s.engine = Some(id.clone()))?;
+                if image {
+                    state.update_settings(|s| s.image_engine = Some(id.clone()))?;
+                } else {
+                    state.update_settings(|s| s.engine = Some(id.clone()))?;
+                }
                 return Ok(id.clone());
             }
             Err(e) if e == "Cancelled" => return Err(e),
@@ -365,15 +443,20 @@ fn known_model(paths: &Paths, id: &str) -> Res<()> {
 #[tauri::command]
 async fn remove_engine(app: AppHandle, state: State<'_, AppState>, id: String) -> Res<()> {
     not_in_preview()?;
+    not_while_generating(&state)?;
     let paths = state.paths()?;
     known_engine(&id)?;
     if state.server.status().engine.as_deref() == Some(id.as_str()) {
         state.server.stop(&app, &paths).await;
     }
     engine::remove(&paths, &id).map_err(err)?;
-    if state.settings().engine.as_deref() == Some(id.as_str()) {
-        state.update_settings(|s| s.engine = None)?;
-    }
+    state.update_settings(|s| {
+        for e in [&mut s.engine, &mut s.image_engine] {
+            if e.as_deref() == Some(id.as_str()) {
+                *e = None;
+            }
+        }
+    })?;
     Ok(())
 }
 
@@ -382,8 +465,175 @@ async fn select_engine(app: AppHandle, state: State<'_, AppState>, id: String) -
     let paths = state.paths()?;
     known_engine(&id)?;
     engine::installed(&paths, &id).ok_or("That engine is not installed.")?;
+    if engine::find(&id).is_some_and(|b| b.kind == engine::Kind::Image) {
+        return state.update_settings(|s| s.image_engine = Some(id));
+    }
     state.update_settings(|s| s.engine = Some(id))?;
     restart_if_running(&app, &state).await
+}
+
+// ------------------------------------------------------------------ creating images
+
+fn known_image_model(id: &str) -> Res<images::ImageModel> {
+    images::find(id).ok_or_else(|| "Unknown image model.".into())
+}
+
+#[tauri::command]
+async fn download_image_model(app: AppHandle, state: State<'_, AppState>, id: String) -> Res<()> {
+    let paths = state.paths()?;
+    let m = known_image_model(&id)?;
+    let task = format!("image-model:{id}");
+    let cancel = state.begin_task(&task)?;
+    let result = images::download(&app, &state.http, &paths, &m, cancel).await;
+    state.end_task(&task);
+    download::emit_end(&app, &task, result.as_ref().err().map(|e| format!("{e:#}")));
+    result.map_err(err)?;
+    if state.settings().image_model.is_none() {
+        state.update_settings(|s| s.image_model = Some(id))?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn delete_image_model(state: State<AppState>, id: String) -> Res<()> {
+    not_in_preview()?;
+    not_while_generating(&state)?;
+    let paths = state.paths()?;
+    known_image_model(&id)?;
+    if state.is_running(&format!("image-model:{id}")) {
+        return Err("It is still downloading: cancel the download first.".into());
+    }
+    images::delete(&paths, &id).map_err(err)?;
+    if state.settings().image_model.as_deref() == Some(id.as_str()) {
+        state.update_settings(|s| s.image_model = None)?;
+    }
+    Ok(())
+}
+
+/// A short file name for a created image, from its description.
+fn image_file_name(prompt: &str) -> String {
+    let words: String = prompt.chars().map(|c| if c.is_alphanumeric() { c } else { ' ' }).collect();
+    let name: String = words.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(40).collect();
+    let name = name.trim();
+    // Names Windows reserves for devices (CON, NUL, COM1…) can't be file names.
+    let reserved = matches!(name.to_ascii_uppercase().as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || regex::Regex::new(r"(?i)^(COM|LPT)[0-9¹²³]$").is_ok_and(|r| r.is_match(name));
+    format!("{}.png", if name.is_empty() || reserved { "image" } else { name })
+}
+
+/// Creates an image from a description with the image model (Setup → "Creating images"). The chat
+/// model is unloaded first to free memory; the next chat message loads it again.
+#[tauri::command]
+async fn create_image(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    chat_id: Option<String>,
+    prompt: String,
+    shape: String,
+    on_event: Channel<chats::ChatEvent>,
+) -> Res<String> {
+    let paths = state.paths()?;
+    let prompt = prompt.trim().to_string();
+    if prompt.is_empty() {
+        return Err("Describe the image to create.".into());
+    }
+    if prompt.chars().count() > 2000 {
+        return Err("The description is too long (at most 2000 characters).".into());
+    }
+    let s = state.settings();
+    let engine_id = s.image_engine.clone().filter(|id| engine::find(id).is_some_and(|b| b.kind == engine::Kind::Image));
+    let engine = engine_id
+        .as_deref()
+        .and_then(|id| engine::installed(&paths, id))
+        .ok_or("Install the image engine first: Setup → \"AI engines\".")?;
+    let model = s
+        .image_model
+        .as_deref()
+        .and_then(images::find)
+        .filter(|m| images::is_installed(&paths, m))
+        .ok_or("Download an image model first: Setup → \"Models\".")?;
+    if !paths::inside_user_profile(&paths.root) {
+        paths::require_tree_owned_by_me(&engine.bin_dir)
+            .map_err(|e| format!("Lychnos won't run the image engine: {e:#}. Remove it in Setup and install it again."))?;
+        paths::require_tree_owned_by_me(&paths.models().join("images").join(&model.id))
+            .map_err(|e| format!("Lychnos won't load this image model: {e:#}. Delete it in Setup and download it again."))?;
+    }
+    let build = engine_id.as_deref().and_then(engine::find);
+
+    let cancel = state.begin_task(GENERATING).map_err(|_| BUSY.to_string())?;
+    *state.generation.lock().unwrap() = Some(cancel.clone());
+    let progress = |text: String, fraction: Option<f64>| {
+        let _ = on_event.send(chats::ChatEvent::Progress { text, fraction });
+    };
+    let result = async {
+        // Usually the chat model and the image model don't both fit in memory.
+        if state.server.status().phase != Phase::Stopped {
+            progress("Unloading the chat model to free memory…".into(), None);
+            state.server.stop(&app, &paths).await;
+            tokio::time::sleep(std::time::Duration::from_millis(800)).await; // let Windows take the memory back
+        }
+        // Memory safeguard, like for chat models: only start if it fits the memory free right now.
+        let plan = images::plan(&model, &state.hardware, build, hardware::available_ram_gb(), &shape).map_err(err)?;
+        let mut chat = chats::add_image_request(&paths, chat_id, &prompt).map_err(err)?;
+        let _ = on_event.send(chats::ChatEvent::Started { chat_id: chat.id.clone(), title: chat.title.clone() });
+        let work = paths.folder("images").join(format!("work-{}", attach::new_id().map_err(err)?));
+        let started = std::time::Instant::now();
+        let made = async {
+            let png = images::generate(&paths, &engine, &model, &prompt, &plan, &work, |p| match p {
+                images::Progress::Loading => progress(format!("Loading {}…", model.name), None),
+                images::Progress::Step(n, total) => progress(format!("Creating the image… step {n} of {total}"), Some(n as f64 / total.max(1) as f64)),
+                images::Progress::Finishing => progress("Finishing the image…".into(), Some(1.0)),
+            }, cancel.clone())
+            .await?;
+            let named = work.join(image_file_name(&prompt));
+            std::fs::rename(&png, &named)?;
+            // Stored like an attached image (checked and re-encoded by the isolated file reader).
+            let added = attach::add_file(&paths, &named).await?;
+            let mut stored = attach::commit(&paths, &chat.id, std::slice::from_ref(&added.attachment.id))?;
+            let image = stored.pop().ok_or_else(|| anyhow::anyhow!("the image was not stored"))?;
+            let mut text = format!(
+                "Created with {} · {}×{} · {} s",
+                model.name, plan.size.0, plan.size.1, started.elapsed().as_secs()
+            );
+            if let Some(n) = &plan.note {
+                text.push_str(&format!(" ({n})"));
+            }
+            chats::add_created_image(&paths, &mut chat, text, &model.id, image)
+        }
+        .await;
+        let _ = std::fs::remove_dir_all(&work);
+        if let Err(e) = made {
+            let message = if e.is::<download::Cancelled>() { "Stopped.".to_string() } else { format!("Couldn't create the image: {e:#}") };
+            // Answer the request anyway, so the chat keeps taking turns (some chat models refuse two user
+            // messages in a row).
+            let _ = chats::add_image_failure(&paths, &mut chat, &message);
+            return Err(message);
+        }
+        let _ = on_event.send(chats::ChatEvent::Done { chat_id: chat.id.clone() });
+        Ok::<String, String>(chat.id)
+    }
+    .await;
+    *state.generation.lock().unwrap() = None;
+    state.end_task(GENERATING);
+    if let Err(e) = &result {
+        let _ = on_event.send(chats::ChatEvent::Error { message: e.clone() });
+    }
+    result
+}
+
+/// A created image, full size (as a data: URL), to show in the chat.
+#[tauri::command]
+fn created_image(state: State<AppState>, chat_id: String, id: String) -> Res<String> {
+    let paths = state.paths()?;
+    let chat = chats::load(&paths, &chat_id).map_err(err)?;
+    let a = chat
+        .messages
+        .iter()
+        .filter(|m| m.role == "assistant")
+        .flat_map(|m| &m.attachments)
+        .find(|a| a.id == id && a.kind == "image")
+        .ok_or("Image not found.")?;
+    attach::image_data_url(&paths, &chat_id, a).map_err(err)
 }
 
 // ------------------------------------------------------------------ models
@@ -404,6 +654,55 @@ async fn download_model(app: AppHandle, state: State<'_, AppState>, id: String) 
     Ok(())
 }
 
+/// Checks a downloaded model against the fingerprint (SHA-256) recorded when it was added, to find
+/// files damaged on disk or changed since. Returns false when the file does not match (it is then
+/// deleted, so it is never loaded).
+#[tauri::command]
+async fn verify_model(app: AppHandle, state: State<'_, AppState>, id: String) -> Res<bool> {
+    let paths = state.paths()?;
+    known_model(&paths, &id)?;
+    let m = models::find(&paths, &id).ok_or("Unknown model.")?;
+    if !models::is_installed(&paths, &id) {
+        return Err("This model is not downloaded.".into());
+    }
+    if m.sha256.is_none() {
+        return Err("No fingerprint was recorded for this model when it was added, so it can't be checked.".into());
+    }
+    let task = format!("model:{id}");
+    let cancel = state.begin_task(&task)?;
+    let mut bad = Vec::new();
+    let mut failure = None;
+    for (path, expected) in models::pinned_files(&paths, &m) {
+        let Some(expected) = expected else { continue };
+        match download::hash_file(&app, &path, &task, "Checking the file", cancel.clone()).await {
+            Ok(actual) if actual.eq_ignore_ascii_case(expected.trim()) => {}
+            Ok(_) => bad.push(path),
+            Err(e) => {
+                failure = Some(format!("{e:#}"));
+                break;
+            }
+        }
+    }
+    state.end_task(&task);
+    download::emit_end(&app, &task, failure.clone());
+    if let Some(e) = failure {
+        return Err(e);
+    }
+    if bad.is_empty() {
+        return Ok(true);
+    }
+    // Damaged or altered: never load it again. Only the file(s) go; the model stays in the list.
+    if state.server.status().model.as_deref() == Some(id.as_str()) {
+        state.server.stop(&app, &paths).await;
+    }
+    for path in bad {
+        std::fs::remove_file(path).map_err(|_| {
+            "The file did not match its fingerprint but could not be deleted (is the AI using it? Press Stop and verify again)."
+        })?;
+    }
+    Ok(false)
+}
+
 #[tauri::command]
 fn cancel_task(state: State<AppState>, task: String) {
     if let Some(flag) = state.tasks.lock().unwrap().get(&task) {
@@ -413,6 +712,7 @@ fn cancel_task(state: State<AppState>, task: String) {
 
 #[tauri::command]
 async fn delete_model(app: AppHandle, state: State<'_, AppState>, id: String) -> Res<()> {
+    not_while_generating(&state)?;
     not_in_preview()?;
     let paths = state.paths()?;
     known_model(&paths, &id)?;
@@ -420,10 +720,42 @@ async fn delete_model(app: AppHandle, state: State<'_, AppState>, id: String) ->
         state.server.stop(&app, &paths).await;
     }
     models::delete(&paths, &id).map_err(err)?;
-    if state.settings().model.as_deref() == Some(id.as_str()) {
-        state.update_settings(|s| s.model = None)?;
-    }
+    state.update_settings(|s| {
+        for role in [&mut s.model, &mut s.coding_model, &mut s.vision_model] {
+            if role.as_deref() == Some(id.as_str()) {
+                *role = None;
+            }
+        }
+    })?;
     Ok(())
+}
+
+/// Model roles: chooses the model for coding chats or for chats with images (`None` = the chat model).
+#[tauri::command]
+fn set_role_model(state: State<AppState>, role: String, id: Option<String>) -> Res<()> {
+    let paths = state.paths()?;
+    if let Some(id) = id.as_ref().filter(|_| role != "image") {
+        known_model(&paths, id)?;
+        if !models::is_installed(&paths, id) {
+            return Err("That model is not downloaded yet.".into());
+        }
+        if role == "vision" && !models::find(&paths, id).is_some_and(|m| models::has_vision(&paths, &m)) {
+            return Err("That model can't see images (or its image support isn't downloaded).".into());
+        }
+    }
+    if role == "image" {
+        let id = id.ok_or("Choose an image model.")?;
+        let m = known_image_model(&id)?;
+        if !images::is_installed(&paths, &m) {
+            return Err("That image model is not downloaded yet.".into());
+        }
+        return state.update_settings(|s| s.image_model = Some(id));
+    }
+    match role.as_str() {
+        "coding" => state.update_settings(|s| s.coding_model = id),
+        "vision" => state.update_settings(|s| s.vision_model = id),
+        _ => Err("Unknown role.".into()),
+    }
 }
 
 #[tauri::command]
@@ -440,13 +772,26 @@ async fn select_model(app: AppHandle, state: State<'_, AppState>, id: String) ->
 // ------------------------------------------------------------------ engine process
 
 async fn restart_if_running(app: &AppHandle, state: &AppState) -> Res<()> {
-    if state.server.status().phase != Phase::Stopped {
-        start(app, state).await?;
+    if state.server.status().phase == Phase::Stopped {
+        return Ok(());
     }
-    Ok(())
+    // While an answer or an image is being made, don't restart: the next message loads the right
+    // model anyway (model roles), and an image unloads the chat model itself.
+    if state.begin_task(GENERATING).is_err() {
+        return Ok(());
+    }
+    let r = start(app, state).await;
+    state.end_task(GENERATING);
+    r
 }
 
+/// Starts the chat model (the Start button, start-up, and changing the chat model).
 async fn start(app: &AppHandle, state: &AppState) -> Res<()> {
+    let model_id = state.settings().model.ok_or("Download a model first (Setup).")?;
+    start_model(app, state, model_id).await
+}
+
+async fn start_model(app: &AppHandle, state: &AppState, model_id: String) -> Res<()> {
     let paths = state.paths()?;
     let s = state.settings();
     let engine_id = s.engine.ok_or("Install an AI engine first (Setup).")?;
@@ -454,17 +799,24 @@ async fn start(app: &AppHandle, state: &AppState) -> Res<()> {
     // Outside the user profile, only run engine files this user owns (never files another account
     // put there).
     if !paths::inside_user_profile(&paths.root) {
-        for entry in std::fs::read_dir(&engine.bin_dir).map_err(|e| e.to_string())?.flatten() {
-            paths::require_owned_by_me(&entry.path())
-                .map_err(|_| format!("The AI engine's files in {} were changed by another Windows account. Remove the engine in Setup and install it again.", engine.bin_dir.display()))?;
-        }
+        paths::require_tree_owned_by_me(&engine.bin_dir)
+            .map_err(|e| format!("Lychnos won't run the AI engine: {e:#}. Remove the engine in Setup and install it again."))?;
     }
-    let model_id = s.model.ok_or("Download a model first (Setup).")?;
     if !models::is_installed(&paths, &model_id) {
         return Err("The selected model is not downloaded yet.".into());
     }
-    let model_name = models::find(&paths, &model_id).map_or(model_id.clone(), |m| m.name);
+    let model = models::find(&paths, &model_id);
+    let model_name = model.as_ref().map_or(model_id.clone(), |m| m.name.clone());
     let model_path = models::file_path(&paths, &model_id);
+    // The vision add-on, when the model has one and it is downloaded: then the model can see images.
+    let mmproj = model.as_ref().filter(|m| models::has_vision(&paths, m)).map(|m| models::mmproj_path(&paths, &m.id));
+    if !paths::inside_user_profile(&paths.root) {
+        // A model file planted by another account could target the engine's file reader.
+        for f in std::iter::once(&model_path).chain(mmproj.as_ref()) {
+            (if paths::is_link(f) { Err(anyhow::anyhow!("the model file is a link")) } else { paths::require_owned_by_me(f) })
+                .map_err(|e| format!("Lychnos won't load this model: {e:#}. Delete it in Setup and download it again."))?;
+        }
+    }
 
     // Free the memory of a running engine first, so the free-memory check below is accurate.
     if state.server.status().phase != Phase::Stopped {
@@ -474,7 +826,10 @@ async fn start(app: &AppHandle, state: &AppState) -> Res<()> {
 
     // Memory safeguard: pick a context that fits the memory free right now, or refuse to start.
     let build = engine::find(&engine_id);
-    let chosen = gguf::read(&model_path).map_err(err).and_then(|info| {
+    let mmproj_bytes = mmproj.as_ref().and_then(|p| std::fs::metadata(p).ok()).map_or(0, |m| m.len());
+    let chosen = gguf::read(&model_path).map_err(err).and_then(|mut info| {
+        // The vision add-on is loaded too.
+        info.file_bytes = info.file_bytes.saturating_add(mmproj_bytes);
         context::choose_for_start(&info, s.ctx_size, &state.hardware, build, hardware::available_ram_gb()).map_err(err)
     });
     let (ctx_size, note) = match chosen {
@@ -485,8 +840,20 @@ async fn start(app: &AppHandle, state: &AppState) -> Res<()> {
         }
     };
 
-    let args = StartArgs { engine, model_path, model_id, model_name, ctx_size, note };
-    state.server.start(app, &state.http, &paths, args).await.map_err(err)
+    let args = StartArgs { engine, model_path, mmproj, model_id, model_name, ctx_size, note };
+    let run = state.server.start(app, &state.http, &paths, args).await.map_err(err)?;
+    // Watchdog: notice if the engine stops on its own later.
+    let app = app.clone();
+    let log = server::log_file(&paths);
+    tauri::async_runtime::spawn(async move {
+        loop {
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            if !app.state::<AppState>().server.watch(&app, run, &log).await {
+                break;
+            }
+        }
+    });
+    Ok(())
 }
 
 #[derive(Serialize)]
@@ -530,8 +897,24 @@ async fn context_options(state: State<'_, AppState>) -> Res<ContextChoices> {
 
 #[tauri::command]
 async fn start_engine(app: AppHandle, state: State<'_, AppState>) -> Res<()> {
-    start(&app, &state).await
+    // Held while starting, so an image can't begin (and measure the free memory) while a chat model
+    // is still loading, and the other way round.
+    state.begin_task(GENERATING).map_err(|_| BUSY.to_string())?;
+    let r = start(&app, &state).await;
+    state.end_task(GENERATING);
+    r
 }
+
+/// Refuses actions that would delete or change what an answer or an image is using right now.
+fn not_while_generating(state: &AppState) -> Res<()> {
+    if state.is_running(GENERATING) { Err(BUSY.into()) } else { Ok(()) }
+}
+
+const BUSY: &str = "Wait until the current answer or image is finished, or the AI has finished loading.";
+
+/// Task held while a chat answer or an image is being made: only one at a time (they share the
+/// memory, the engines and the Stop button).
+const GENERATING: &str = "generating";
 
 #[tauri::command]
 async fn stop_engine(app: AppHandle, state: State<'_, AppState>) -> Res<()> {
@@ -553,6 +936,11 @@ fn list_chats(state: State<AppState>) -> Res<Vec<chats::ChatSummary>> {
 }
 
 #[tauri::command]
+fn search_chats(state: State<AppState>, query: String) -> Res<Vec<chats::ChatSummary>> {
+    Ok(chats::search(&state.paths()?, &query))
+}
+
+#[tauri::command]
 fn get_chat(state: State<AppState>, id: String) -> Res<chats::Chat> {
     chats::load(&state.paths()?, &id).map_err(err)
 }
@@ -560,6 +948,7 @@ fn get_chat(state: State<AppState>, id: String) -> Res<chats::Chat> {
 #[tauri::command]
 fn delete_chat(state: State<AppState>, id: String) -> Res<()> {
     not_in_preview()?;
+    not_while_generating(&state)?;
     chats::delete(&state.paths()?, &id).map_err(err)
 }
 
@@ -570,6 +959,12 @@ fn rename_chat(state: State<AppState>, id: String, title: String) -> Res<()> {
 }
 
 #[tauri::command]
+fn set_chat_coding(state: State<AppState>, id: String, coding: bool) -> Res<()> {
+    not_in_preview()?;
+    chats::set_coding(&state.paths()?, &id, coding).map_err(err)
+}
+
+#[tauri::command]
 fn export_chat(app: AppHandle, state: State<AppState>, id: String) -> Res<String> {
     let path = chats::export_markdown(&state.paths()?, &id).map_err(err)?;
     let _ = app.opener().reveal_item_in_dir(&path);
@@ -577,24 +972,156 @@ fn export_chat(app: AppHandle, state: State<AppState>, id: String) -> Res<String
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 async fn send_message(
+    app: AppHandle,
     state: State<'_, AppState>,
     chat_id: Option<String>,
     text: String,
+    attachments: Vec<String>,
+    coding: bool,
     on_event: Channel<chats::ChatEvent>,
 ) -> Res<String> {
     let paths = state.paths()?;
-    let (api, key) = state.server.api().ok_or("The AI is not ready yet.")?;
-    let model = state.server.status().model.unwrap_or_default();
     let settings = state.settings();
-    let cancel = Arc::new(AtomicBool::new(false));
+    let cancel = state.begin_task(GENERATING).map_err(|_| BUSY.to_string())?;
     *state.generation.lock().unwrap() = Some(cancel.clone());
-    let result = chats::send(&paths, &state.http, &settings, &api, &key, &model, chat_id, text, &on_event, cancel).await;
-    *state.generation.lock().unwrap() = None;
-    if let Err(e) = &result {
-        let _ = on_event.send(chats::ChatEvent::Error { message: format!("{e:#}") });
+    let result = async {
+        // Model roles: load the model this chat needs, if another one is loaded.
+        let images = chats::images_in(&paths, chat_id.as_deref(), &attachments).map_err(err)?;
+        let wanted = model_for(&paths, &settings, coding, images)?;
+        let status = state.server.status();
+        // Also (re)load when the last load failed or the engine was changed meanwhile.
+        if status.phase != Phase::Ready || status.model.as_deref() != Some(wanted.model.as_str()) || status.engine != settings.engine {
+            let name = models::find(&paths, &wanted.model).map_or(wanted.model.clone(), |m| m.name);
+            let _ = on_event.send(chats::ChatEvent::Switching { model: name, reason: wanted.reason.into() });
+            start_model(&app, &state, wanted.model.clone()).await?;
+            if cancel.load(Ordering::SeqCst) {
+                return Err("Stopped.".to_string());
+            }
+            let now = state.server.status();
+            if now.phase != Phase::Ready || now.model.as_deref() != Some(wanted.model.as_str()) {
+                return Err(now.message);
+            }
+        }
+        state.server.api_checked().await?;
+        let model = state.server.status().model.unwrap_or_default();
+        chats::send(&paths, &state.http, &settings, &state.server, &model, chat_id, text, attachments, coding, &on_event, cancel)
+            .await
+            .map_err(err)
     }
-    result.map_err(err)
+    .await;
+    *state.generation.lock().unwrap() = None;
+    state.end_task(GENERATING);
+    if let Err(e) = &result {
+        let _ = on_event.send(chats::ChatEvent::Error { message: e.clone() });
+    }
+    result
+}
+
+struct Wanted {
+    model: String,
+    /// Shown while the model loads.
+    reason: &'static str,
+}
+
+/// Model roles: which model a message should go to. A chat with images goes to the "Reading images"
+/// model (new images need one; older images are only described in words without one), a coding
+/// chat to the coding model, anything else to the chat model. Unset roles fall back to the chat model.
+fn model_for(paths: &paths::Paths, s: &Settings, coding: bool, (new_images, old_images): (bool, bool)) -> Res<Wanted> {
+    let installed = |id: &Option<String>| id.clone().filter(|m| models::is_installed(paths, m));
+    let sees = |id: &String| models::find(paths, id).is_some_and(|m| models::has_vision(paths, &m));
+    let chat = installed(&s.model);
+    let coding_model = installed(&s.coding_model).filter(|_| coding);
+    let (base, reason) = match coding_model {
+        Some(m) => (m, "(the coding model)"),
+        None => (chat.clone().ok_or("Download a model first (Setup).")?, "(the chat model)"),
+    };
+    if new_images || old_images {
+        let vision = installed(&s.vision_model).filter(sees).or_else(|| Some(base.clone()).filter(sees)).or_else(|| chat.filter(sees));
+        match vision {
+            Some(model) => return Ok(Wanted { model, reason: "to see the images in this chat" }),
+            None if new_images => {
+                return Err("No model that can see images is set up. In Setup, under \"Models for each task\", choose one for \
+                            \"Reading images\"."
+                    .into())
+            }
+            None => {}
+        }
+    }
+    Ok(Wanted { model: base, reason })
+}
+
+// ------------------------------------------------------------------ attachments
+
+/// Result of adding files: what was added, and why any others were refused.
+#[derive(Serialize, Clone, Default)]
+#[serde(rename_all = "camelCase")]
+struct AttachOutcome {
+    added: Vec<attach::Added>,
+    errors: Vec<String>,
+}
+
+async fn attach_paths(app: &AppHandle, state: &AppState, files: Vec<PathBuf>) -> Res<AttachOutcome> {
+    let paths = state.paths()?;
+    let files: Vec<PathBuf> = files.into_iter().take(attach::MAX_PER_MESSAGE).collect();
+    // The page shows a "Reading…" placeholder for each file until it is ready.
+    let n = files.len() as i64;
+    let _ = app.emit("attachments-reading", n);
+    let mut out = AttachOutcome::default();
+    for f in files {
+        match attach::add_file(&paths, &f).await {
+            Ok(a) => out.added.push(a),
+            Err(e) => out.errors.push(format!("{e:#}")),
+        }
+    }
+    let _ = app.emit("attachments-reading", -n);
+    Ok(out)
+}
+
+/// Opens the file dialog and adds the chosen files. Paths only ever come from the dialog (or a
+/// drop on the window), never from the page, so the page can't ask for an arbitrary file.
+#[tauri::command]
+async fn pick_attachments(app: AppHandle, state: State<'_, AppState>) -> Res<AttachOutcome> {
+    let picked = app
+        .dialog()
+        .file()
+        .add_filter(
+            "Documents and images",
+            &["txt", "md", "pdf", "docx", "csv", "json", "png", "jpg", "jpeg", "gif", "webp", "bmp", "html", "xml", "log",
+              "py", "rs", "js", "ts", "java", "c", "cpp", "cs", "go", "sql", "yaml", "yml", "toml"],
+        )
+        .add_filter("All files", &["*"])
+        .blocking_pick_files()
+        .unwrap_or_default();
+    let files: Vec<PathBuf> = picked.into_iter().filter_map(|p| p.into_path().ok()).collect();
+    attach_paths(&app, &state, files).await
+}
+
+/// An image pasted into the message box.
+#[tauri::command]
+async fn attach_pasted(state: State<'_, AppState>, name: String, data: String) -> Res<attach::Added> {
+    attach::add_pasted(&state.paths()?, &name, &data).await.map_err(err)
+}
+
+#[tauri::command]
+fn discard_attachment(state: State<AppState>, id: String) -> Res<()> {
+    attach::discard(&state.paths()?, &id).map_err(err)
+}
+
+#[tauri::command]
+fn attachment_thumb(state: State<AppState>, chat_id: String, id: String) -> Res<String> {
+    attach::thumb(&state.paths()?, &chat_id, &id).map_err(err)
+}
+
+/// Opens a sent attachment in the PC's own viewer (the image, or the text that was read from it).
+#[tauri::command]
+fn open_attachment(app: AppHandle, state: State<AppState>, chat_id: String, id: String) -> Res<()> {
+    let paths = state.paths()?;
+    let chat = chats::load(&paths, &chat_id).map_err(err)?;
+    let a = chat.messages.iter().flat_map(|m| &m.attachments).find(|a| a.id == id).ok_or("Attachment not found.")?;
+    let file = attach::openable(&paths, &chat_id, a).map_err(err)?;
+    app.opener().open_path(file.display().to_string(), None::<&str>).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -648,6 +1175,7 @@ fn open_folder(app: AppHandle, state: State<AppState>, key: String) -> Res<()> {
 
 #[tauri::command]
 async fn clear_folder(app: AppHandle, state: State<'_, AppState>, key: String) -> Res<()> {
+    not_while_generating(&state)?;
     not_in_preview()?;
     let p = folder_path(&state, &key)?;
     if key == "root" {
@@ -665,8 +1193,16 @@ async fn clear_folder(app: AppHandle, state: State<'_, AppState>, key: String) -
     }
     paths::clear_dir(&p).map_err(err)?;
     match key.as_str() {
-        "models" => state.update_settings(|s| s.model = None)?,
-        "engines" => state.update_settings(|s| s.engine = None)?,
+        "models" => state.update_settings(|s| {
+            s.model = None;
+            s.coding_model = None;
+            s.vision_model = None;
+            s.image_model = None;
+        })?,
+        "engines" => state.update_settings(|s| {
+            s.engine = None;
+            s.image_engine = None;
+        })?,
         _ => {}
     }
     Ok(())
@@ -784,6 +1320,7 @@ fn save_search_settings(state: State<AppState>, provider: String, brave_api_key:
             return Err("The SearXNG address must look like http://server:port (no login, ? or #).".into());
         }
     }
+    web::clear_cache(); // results from the old settings must not be reused
     state.update_settings(|s| {
         s.search_provider = provider;
         s.brave_api_key = brave_api_key.trim().into();
@@ -793,9 +1330,12 @@ fn save_search_settings(state: State<AppState>, provider: String, brave_api_key:
 
 /// Runs a real search with the current settings, so the user can check the provider works.
 #[tauri::command]
-async fn test_search(state: State<'_, AppState>) -> Res<usize> {
+async fn test_search(state: State<'_, AppState>) -> Res<(usize, String)> {
     let settings = state.settings();
-    web::search(&settings, "local AI assistant").await.map(|r| r.len()).map_err(err)
+    web::search(&settings, "local AI assistant")
+        .await
+        .map(|(r, provider)| (r.len(), web::provider_label(provider).to_string()))
+        .map_err(err)
 }
 
 // ------------------------------------------------------------------ app
@@ -812,6 +1352,8 @@ fn uninstaller_data_command(remove: bool) -> i32 {
     let ok = paths::remove_all_data(&data).is_ok();
     paths::remove_config();
     paths::remove_window_cache();
+    #[cfg(windows)]
+    sandbox::remove_profile(); // the file reader's sandbox profile
     if ok { 0 } else { 2 }
 }
 
@@ -821,6 +1363,10 @@ pub fn run() {
     //   --data-status  exit code 0 if there is Lychnos data to delete, 1 if not
     //   --remove-data  delete it (never following folder links), exit code 0 on success
     let args: Vec<String> = std::env::args().collect();
+    // Helper process that reads attached files in isolation (see attach.rs).
+    if args.get(1).map(String::as_str) == Some("--lychnos-worker") {
+        std::process::exit(attach::worker_main(&args[2..]));
+    }
     if args.iter().any(|a| a == "--data-status" || a == "--remove-data") {
         std::process::exit(uninstaller_data_command(args.iter().any(|a| a == "--remove-data")));
     }
@@ -865,13 +1411,37 @@ pub fn run() {
         // The window only ever shows Lychnos's own pages; links are opened in the user's browser.
         .plugin(
             tauri::plugin::Builder::<tauri::Wry, ()>::new("navigation-guard")
-                .on_navigation(|_webview, url| url.scheme() == "tauri" || url.host_str() == Some("tauri.localhost"))
+                .on_navigation(|_webview, url| {
+                    url.scheme() == "tauri"
+                        || url.host_str() == Some("tauri.localhost")
+                        // Development builds (`npm run dev`) load the same pages from Tauri's local dev
+                        // server; release builds never accept it.
+                        || (cfg!(debug_assertions)
+                            && url.scheme() == "http"
+                            && matches!(url.host_str(), Some("127.0.0.1" | "localhost"))
+                            && url.port() == Some(1430))
+                })
                 .build(),
         )
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(state)
+        // Files dropped on the window are attached to the message being written.
+        .on_window_event(|window, event| {
+            if let tauri::WindowEvent::DragDrop(tauri::DragDropEvent::Drop { paths, .. }) = event {
+                let app = window.app_handle().clone();
+                let files = paths.clone();
+                tauri::async_runtime::spawn(async move {
+                    let state = app.state::<AppState>();
+                    let outcome = attach_paths(&app, &state, files).await.unwrap_or_else(|e| AttachOutcome {
+                        added: vec![],
+                        errors: vec![e],
+                    });
+                    let _ = app.emit("attachments-added", outcome);
+                });
+            }
+        })
         .invoke_handler(tauri::generate_handler![
             bootstrap,
             pick_folder,
@@ -882,18 +1452,31 @@ pub fn run() {
             remove_engine,
             select_engine,
             download_model,
+            verify_model,
             cancel_task,
             delete_model,
             select_model,
+            set_role_model,
+            download_image_model,
+            delete_image_model,
+            create_image,
+            created_image,
+            set_chat_coding,
             start_engine,
             stop_engine,
             engine_status,
             list_chats,
+            search_chats,
             get_chat,
             delete_chat,
             rename_chat,
             export_chat,
             send_message,
+            pick_attachments,
+            attach_pasted,
+            discard_attachment,
+            attachment_thumb,
+            open_attachment,
             stop_generation,
             folders,
             open_folder,
@@ -917,4 +1500,89 @@ pub fn run() {
                 app.state::<AppState>().server.kill_now();
             }
         });
+}
+
+#[cfg(test)]
+mod role_tests {
+    use super::*;
+
+    fn setup(files: &[&str]) -> (paths::Paths, PathBuf) {
+        let tmp = std::env::temp_dir().join(format!("lychnos-roles-{}", rand_suffix()));
+        let p = paths::Paths::new(tmp.clone());
+        std::fs::create_dir_all(p.models()).unwrap();
+        for f in files {
+            std::fs::write(p.models().join(f), b"GGUF").unwrap();
+        }
+        (p, tmp)
+    }
+
+    fn rand_suffix() -> String {
+        format!("{:x}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos())
+    }
+
+    fn pick(p: &paths::Paths, s: &Settings, coding: bool, images: (bool, bool)) -> Result<String, String> {
+        model_for(p, s, coding, images).map(|w| w.model)
+    }
+
+    #[test]
+    fn each_task_gets_its_model() {
+        let (p, tmp) = setup(&["qwen3-8b.gguf", "qwen2.5-coder-7b.gguf", "qwen3-vl-8b.gguf", "qwen3-vl-8b.mmproj.gguf", "gemma3-12b.gguf"]);
+        let mut s = Settings { model: Some("qwen3-8b".into()), ..Settings::default() };
+        // Nothing set for coding or images: the chat model, and no model for new images.
+        assert_eq!(pick(&p, &s, false, (false, false)).unwrap(), "qwen3-8b");
+        assert_eq!(pick(&p, &s, true, (false, false)).unwrap(), "qwen3-8b");
+        assert!(pick(&p, &s, false, (true, false)).is_err(), "new images need a model that sees them");
+        assert_eq!(pick(&p, &s, false, (false, true)).unwrap(), "qwen3-8b", "older images are described in words");
+
+        s.coding_model = Some("qwen2.5-coder-7b".into());
+        s.vision_model = Some("qwen3-vl-8b".into());
+        assert_eq!(pick(&p, &s, true, (false, false)).unwrap(), "qwen2.5-coder-7b");
+        assert_eq!(pick(&p, &s, false, (false, false)).unwrap(), "qwen3-8b");
+        assert_eq!(pick(&p, &s, true, (true, false)).unwrap(), "qwen3-vl-8b", "images win over coding");
+        assert_eq!(pick(&p, &s, false, (false, true)).unwrap(), "qwen3-vl-8b");
+
+        // Gemma 3 without its image support downloaded can't be the image model.
+        s.vision_model = Some("gemma3-12b".into());
+        assert!(pick(&p, &s, false, (true, false)).is_err());
+        // A role whose model was deleted falls back to the chat model.
+        s.coding_model = Some("qwen3-coder-30b-a3b".into());
+        assert_eq!(pick(&p, &s, true, (false, false)).unwrap(), "qwen3-8b");
+        // No vision model set, but the chat model sees images: it is used.
+        s.vision_model = None;
+        s.model = Some("qwen3-vl-8b".into());
+        assert_eq!(pick(&p, &s, false, (true, false)).unwrap(), "qwen3-vl-8b");
+        let _ = std::fs::remove_dir_all(tmp);
+    }
+
+    #[test]
+    fn recommendations_per_role() {
+        use hardware::{Gpu, Hardware};
+        let cpu_only = Hardware { cpu_name: "x".into(), cpu_cores: 8, ram_gb: 16.0, avx2: true, gpus: vec![] };
+        let cpu = engine::BUILDS.iter().find(|b| !b.uses_gpu && b.kind == engine::Kind::Chat);
+        assert_eq!(models::recommend(models::Role::Coding, &cpu_only, cpu).as_deref(), Some("qwen2.5-coder-7b"));
+        assert_eq!(models::recommend(models::Role::Vision, &cpu_only, cpu).as_deref(), Some("qwen3-vl-8b"));
+        let big = Hardware {
+            gpus: vec![Gpu { name: "g".into(), vendor: hardware::Vendor::Nvidia, vram_gb: 24.0, integrated: false }],
+            ram_gb: 64.0,
+            ..cpu_only
+        };
+        let gpu = engine::BUILDS.iter().find(|b| b.uses_gpu && b.kind == engine::Kind::Chat);
+        assert_eq!(models::recommend(models::Role::Coding, &big, gpu).as_deref(), Some("qwen3-coder-30b-a3b"));
+        assert_eq!(models::recommend(models::Role::Vision, &big, gpu).as_deref(), Some("qwen3-vl-30b-a3b"));
+        // Specialised models are never the chat recommendation.
+        let chat = models::recommend(models::Role::Chat, &big, gpu).unwrap();
+        assert!(!chat.contains("coder") && !chat.contains("vl"));
+    }
+}
+
+#[cfg(test)]
+mod image_name_tests {
+    #[test]
+    fn image_file_names_are_safe() {
+        assert_eq!(super::image_file_name("A lighthouse at dusk, watercolour!"), "A lighthouse at dusk watercolour.png");
+        assert_eq!(super::image_file_name("nul"), "image.png");
+        assert_eq!(super::image_file_name("com1"), "image.png");
+        assert_eq!(super::image_file_name("../../x"), "x.png");
+        assert_eq!(super::image_file_name("!!!"), "image.png");
+    }
 }

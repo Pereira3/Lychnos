@@ -13,9 +13,9 @@ use serde::{Deserialize, Serialize};
 
 /// The user-facing data subfolders. Each one can be opened or wiped from Settings.
 pub const FOLDERS: &[(&str, &str)] = &[
-    ("chats", "Chats"),
-    ("images", "Generated images"),
-    ("uploads", "Uploaded files"),
+    ("chats", "Chats (with their files and created images)"),
+    ("images", "Image work files (temporary)"),
+    ("uploads", "Attachments not sent yet"),
     ("models", "Models"),
     ("engines", "AI engines"),
     ("logs", "Logs"),
@@ -105,6 +105,37 @@ pub fn require_owned_by_me(path: &Path) -> Result<()> {
 
 #[cfg(not(windows))]
 pub fn require_owned_by_me(_path: &Path) -> Result<()> {
+    Ok(())
+}
+
+/// `require_owned_by_me` for a folder and everything inside it. Links (symlinks, junctions) are
+/// refused rather than followed: Lychnos never creates them, so one there was put by someone else.
+pub fn require_tree_owned_by_me(dir: &Path) -> Result<()> {
+    const MAX_ENTRIES: usize = 20_000;
+    let mut seen = 0usize;
+    if is_link(dir) {
+        bail!("{} is a link, which Lychnos never creates; it won't use this folder", dir.display());
+    }
+    let mut stack = vec![dir.to_path_buf()];
+    require_owned_by_me(dir)?;
+    while let Some(d) = stack.pop() {
+        for entry in fs::read_dir(&d).with_context(|| format!("cannot read {}", d.display()))? {
+            let entry = entry?;
+            seen += 1;
+            if seen > MAX_ENTRIES {
+                bail!("{} has too many files to check", dir.display());
+            }
+            let p = entry.path();
+            let ft = entry.file_type()?;
+            if ft.is_symlink() {
+                bail!("{} is a link, which Lychnos never creates; it won't use this folder", p.display());
+            }
+            require_owned_by_me(&p)?;
+            if ft.is_dir() {
+                stack.push(p);
+            }
+        }
+    }
     Ok(())
 }
 
@@ -483,7 +514,7 @@ pub fn clear_dir(path: &Path) -> Result<()> {
 }
 
 /// A symbolic link or Windows junction (deleting through it would delete someone else's files).
-fn is_link(p: &Path) -> bool {
+pub fn is_link(p: &Path) -> bool {
     fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink())
 }
 
@@ -563,6 +594,31 @@ mod tests {
         remove_all_data(&data).unwrap();
         assert!(shared.join("their-model.gguf").exists(), "the other app's file must survive");
         assert!(!data.models().exists(), "the link itself is removed");
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    /// The engine-folder check walks everything inside and refuses links instead of following them.
+    #[cfg(windows)]
+    #[test]
+    fn tree_check_refuses_links() {
+        let tmp = std::env::temp_dir().join("lychnos-tree-test");
+        let _ = fs::remove_dir_all(&tmp);
+        let engine = tmp.join("engine");
+        fs::create_dir_all(engine.join("sub")).unwrap();
+        fs::write(engine.join("sub").join("lib.dll"), "x").unwrap();
+        require_tree_owned_by_me(&engine).unwrap();
+        let elsewhere = tmp.join("elsewhere");
+        fs::create_dir_all(&elsewhere).unwrap();
+        let ok = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(engine.join("sub").join("link"))
+            .arg(&elsewhere)
+            .output()
+            .unwrap()
+            .status
+            .success();
+        assert!(ok, "could not create a junction");
+        assert!(require_tree_owned_by_me(&engine).is_err());
         let _ = fs::remove_dir_all(&tmp);
     }
 }

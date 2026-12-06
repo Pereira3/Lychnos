@@ -12,6 +12,12 @@ const ui = {
   chatId: null,            // open chat
   chat: null,              // open chat data
   generating: false,
+  pending: [],             // attachments added to the message being written
+  reading: 0,              // attachments still being read (shown as placeholders)
+  coding: false,           // the open chat is a coding chat (answered by the coding model)
+  modelFilter: "all",      // Setup: show all models, or only those best at one task
+  imageMode: false,        // "🎨 Image" is on: the message describes an image to create
+  openBuilds: new Set(),   // Setup: engine groups whose "Other builds" list is open
 };
 
 // ------------------------------------------------------------------ helpers
@@ -156,7 +162,12 @@ function setStatus(s) {
 
 $("#power").onclick = async () => {
   if (ui.status.phase === "stopped" || ui.status.phase === "error") {
-    invoke("start_engine").catch((e) => { if (!String(e).includes("first")) return; toast(String(e), true); switchView("setup"); });
+    invoke("start_engine").catch((e) => {
+      const msg = String(e);
+      // Other start errors are shown by the status itself.
+      if (msg.startsWith("Wait until")) toast(msg, true);
+      else if (msg.includes("first")) { toast(msg, true); switchView("setup"); }
+    });
   } else {
     await call("stop_engine");
   }
@@ -169,7 +180,8 @@ function renderLock() {
   const lock = $("#lock");
   const ov = ui.overview;
   const s = ui.status;
-  const ready = s.phase === "ready";
+  // Creating images doesn't need the chat model.
+  const ready = s.phase === "ready" || ui.imageMode;
   $("#input").disabled = !ready && !ui.generating;
   $("#send").disabled = !ready && !ui.generating;
   if (ready || !ov) { lock.classList.add("hidden"); return; }
@@ -256,8 +268,20 @@ function renderSetup() {
     refresh();
   };
 
-  $("#engines").innerHTML = ov.engines.map((e) => {
-    const b = e.build, inUse = ov.settings.engine === b.id && e.installed;
+  $("#engines").innerHTML = engineItems(ov.engines, rec, ov.settings.engine, "text");
+  renderImageSetup();
+  renderRoles();
+  const filters = [["all", "All"], ...TASKS.map((t) => [t.key, t.label])];
+  $("#model-filter").innerHTML = `<span class="muted small">Show:</span>` + filters.map(([k, l]) =>
+    `<button class="chip ${ui.modelFilter === k ? "on" : ""}" data-model-filter="${k}">${esc(l)}</button>`).join("");
+  renderModelList();
+}
+
+/// The builds of one engine: those installed (or being installed) are shown, the others are folded
+/// under "Other builds" so the list stays short.
+function engineItems(list, rec, inUseId, group) {
+  const item = (e) => {
+    const b = e.build, inUse = inUseId === b.id && e.installed;
     const task = `engine:${b.id}`;
     const badges = [
       b.id === rec.build ? `<span class="badge rec">Recommended</span>` : "",
@@ -271,29 +295,204 @@ function renderSetup() {
     const detail = e.installed ? ` · version ${esc(e.installed.version)}${e.installed.devices.length ? " · " + esc(e.installed.devices.join(", ")) : ""}` : "";
     return `<div class="item"><div class="name">${esc(b.label)} ${badges}</div><div class="actions">${actions}</div>
       <div class="desc">${esc(b.description)}${detail}</div>${e.busy ? `<div class="bar-slot">${progressBar(task)}</div>` : ""}</div>`;
-  }).join("");
+  };
+  const shown = list.filter((e) => e.installed || e.busy);
+  const others = list.filter((e) => !shown.includes(e));
+  const more = others.length
+    ? `<details class="more-builds" data-builds="${group}" ${ui.openBuilds.has(group) ? "open" : ""}>
+        <summary>${shown.length ? "Other builds" : "All builds"} (${others.length})</summary>${others.map(item).join("")}</details>`
+    : "";
+  return shown.map(item).join("") + more;
+}
 
-  // Models
-  $("#models").innerHTML = ov.models.map((m) => {
-    const x = m.model, inUse = ov.settings.model === x.id && m.installed;
+/// Setup → the image engine (in "AI engines") and the memory warning for image models.
+function renderImageSetup() {
+  const ov = ui.overview;
+  const rec = ov.imageEngineRecommendation;
+  const recBuild = ov.imageEngines.find((e) => e.build.id === rec.build);
+  const anyInstalled = ov.imageEngines.some((e) => e.installed);
+  const busy = ov.imageEngines.some((e) => e.busy);
+  $("#image-engine-rec").innerHTML = anyInstalled || !recBuild ? "" : `<div class="rec"><div class="text"><b>Recommended: ${esc(recBuild.build.label)}</b>
+      <div class="muted small">${esc(rec.reason)}</div></div>
+      <button class="btn primary" id="install-rec-image" ${busy ? "disabled" : ""}>Install recommended</button></div>`;
+  const ir = $("#install-rec-image");
+  if (ir) ir.onclick = async () => {
+    ir.disabled = true;
+    try { const id = await invoke("install_recommended_engine", { image: true }); toast(`Image engine installed: ${ov.imageEngines.find((e) => e.build.id === id).build.label}`); }
+    catch (e) { if (String(e) !== "Cancelled") toast(String(e), true); }
+    refresh();
+  };
+  $("#image-engines").innerHTML = engineItems(ov.imageEngines, rec, ov.settings.imageEngine, "image");
+  const smallest = Math.min(...ov.imageModels.map((m) => m.needGb));
+  $("#image-memory-note").innerHTML = ov.recommendedImage || !["all", "image"].includes(ui.modelFilter) ? "" : `<div class="rec warn"><div class="text"><b>This PC may not have enough memory to create images.</b>
+      <div class="muted small">The smallest image model needs about ${smallest} GB while it works, and this PC has ${ov.hardware.ramGb} GB in total.
+      Lychnos checks the free memory before each image and refuses rather than slow the PC down, so you can still try with other programs closed.</div></div></div>`;
+}
+
+/// One image model in the "Models" list.
+function imageModelItem(m) {
+  const ov = ui.overview;
+  const x = m.model, inUse = ov.settings.imageModel === x.id && m.installed;
+  const task = `image-model:${x.id}`;
+  let actions;
+  if (m.busy) actions = `<button class="btn small" data-cancel="${task}">Cancel</button>`;
+  else if (m.installed) actions = `<button class="btn small danger" data-delete-image="${esc(x.id)}">Delete</button>`;
+  else actions = `<button class="btn small primary" data-download-image="${esc(x.id)}">${m.partialBytes ? "Resume" : "Download"} · ${m.downloadGb} GB</button>`;
+  return modelCard({
+    tasks: ["image"], fit: m.fit, fitNote: m.fitNote, name: x.name, notes: x.notes,
+    badges: [x.id === ov.recommendedImage ? `<span class="badge rec">Recommended</span>` : ""],
+    status: inUse ? "Used for: Creating images" : m.installed ? "Downloaded" : "",
+    used: inUse,
+    facts: [`Needs ~${m.needGb} GB while creating`, m.partialBytes && !m.busy ? `${gb(m.partialBytes)} already downloaded` : ""],
+    license: x.license ? `<a href="${esc(x.licenseUrl)}">${esc(x.license)}</a>` : "",
+    actions, progress: m.busy ? progressBar(task) : "",
+  });
+}
+
+/// A model card in Setup → Models: coloured by what the model is best at, the same way as the
+/// engine panels and the task tiles.
+function modelCard(c) {
+  const main = c.tasks[0] || "none";
+  const tags = TASKS.filter((k) => c.tasks.includes(k.key)).map((k) => `<span class="task-tag ${k.key}" title="${esc(k.tip)}">${esc(k.label)}</span>`).join("");
+  const facts = [...c.facts, `<span class="fit-note"><span class="fit ${c.fit}"></span>${esc(c.fitNote)}</span>`].filter(Boolean);
+  return `<div class="mcard task-${main} ${c.used ? "used" : ""}">
+    <div class="mcard-name">${esc(c.name)}</div>
+    <div class="mcard-tags">${tags}${c.badges.join("")}</div>
+    <div class="mcard-notes">${esc(c.notes)}</div>
+    <div class="mcard-facts">${facts.join(`<span class="sep">·</span>`)}</div>
+    ${c.progress ? `<div class="mcard-progress">${c.progress}</div>` : ""}
+    <div class="mcard-foot">
+      <div class="mcard-status">${c.status ? `<span class="${c.used ? "status-on" : ""}">${c.used ? "✓ " : ""}${esc(c.status)}</span>` : ""}${c.license ? `<span class="muted">License: ${c.license}</span>` : ""}</div>
+      <div class="mcard-actions">${c.actions}</div>
+    </div></div>`;
+}
+
+function renderModelList() {
+  const ov = ui.overview;
+  const text = ov.models.filter((m) => ui.modelFilter === "all" || bestAt(m.model).includes(ui.modelFilter)).map((m) => {
+    const x = m.model;
     const task = `model:${x.id}`;
-    const badges = [
-      x.id === ov.recommendedModel ? `<span class="badge rec">Recommended</span>` : "",
-      x.custom ? `<span class="badge custom">Added by you</span>` : "",
-      inUse ? `<span class="badge on">In use</span>` : m.installed ? `<span class="badge">Downloaded</span>` : "",
-    ].join("");
+    const roles = m.installed ? roleNames(x.id) : [];
+    const loaded = ui.status.model === x.id && ui.status.phase === "ready";
     let actions;
     if (m.busy) actions = `<button class="btn small" data-cancel="${task}">Cancel</button>`;
-    else if (m.installed) actions = (inUse ? "" : `<button class="btn small" data-use-model="${x.id}">Use</button>`) + `<button class="btn small danger" data-delete-model="${x.id}">Delete</button>`;
-    else actions = `<button class="btn small" data-download-model="${x.id}">${m.partialBytes ? "Resume" : "Download"} · ${x.downloadGb} GB</button>`
+    else if (m.installed) actions = (x.mmproj && !m.vision ? `<button class="btn small" data-download-model="${x.id}" title="Download the part that lets this model see images">Add image support · ${x.mmproj.downloadGb} GB</button>` : "")
+      + (x.sha256 ? `<button class="btn small" data-verify-model="${x.id}" title="Check that the file is undamaged and unchanged since it was downloaded">Verify</button>` : "")
+      + `<button class="btn small danger" data-delete-model="${x.id}">Delete</button>`;
+    else actions = `<button class="btn small primary" data-download-model="${x.id}">${m.partialBytes ? "Resume" : "Download"} · ${Math.round((x.downloadGb + (x.mmproj ? x.mmproj.downloadGb : 0)) * 10) / 10} GB</button>`
       + (x.custom ? `<button class="btn small danger" data-delete-model="${x.id}">Remove</button>` : "");
-    return `<div class="item"><div class="name"><span class="fit ${m.fit}" title="${esc(m.fitNote)}"></span>${esc(x.name)} ${badges}</div>
-      <div class="actions">${actions}</div>
-      <div class="desc">${esc(x.notes)} · needs ~${x.needGb} GB · <span title="Fit">${esc(m.fitNote)}</span>${m.partialBytes && !m.busy ? ` · ${gb(m.partialBytes)} already downloaded` : ""}
-        ${x.license ? `<br>License: <a href="https://huggingface.co/${esc(x.repo)}">${esc(x.license)}</a>` : ""}</div>
-      ${m.busy ? progressBar(task) : ""}</div>`;
+    return modelCard({
+      tasks: bestAt(x), fit: m.fit, fitNote: m.fitNote, name: x.name, notes: x.notes,
+      badges: [
+        x.id === ov.recommendedModel ? `<span class="badge rec">Recommended</span>` : "",
+        x.id === ov.recommendedCoding ? `<span class="badge rec">Recommended for coding</span>` : "",
+        x.id === ov.recommendedVision ? `<span class="badge rec">Recommended for reading images</span>` : "",
+        x.custom ? `<span class="badge custom">Added by you</span>` : "",
+        loaded ? `<span class="badge on">Loaded</span>` : "",
+      ],
+      status: roles.length ? "Used for: " + roles.join(" · ") : m.installed ? "Downloaded" : "",
+      used: roles.length > 0,
+      facts: [`Needs ~${x.needGb} GB`, m.partialBytes && !m.busy ? `${gb(m.partialBytes)} already downloaded` : ""],
+      license: x.license ? `<a href="https://huggingface.co/${esc(x.repo)}">${esc(x.license)}</a>` : "",
+      actions, progress: m.busy ? progressBar(task) : "",
+    });
   }).join("");
+  const images = ["all", "image"].includes(ui.modelFilter) ? ov.imageModels.map(imageModelItem).join("") : "";
+  $("#models").innerHTML = text + images
+    ? `<div class="mcards">${text}${images}</div>`
+    : `<p class="muted small">No models for this task yet.</p>`;
 }
+
+/// What a model is best at, from the catalog: chat (recommended for chat), coding (has a coding
+/// preference) and reading images (has image support). Models added by the user are only known to read
+/// images when they come with image support.
+const TASKS = [
+  { key: "chat", label: "Chat", tip: "Everyday questions, writing, summaries, reasoning" },
+  { key: "coding", label: "Coding", tip: "Writing, explaining and fixing code" },
+  { key: "vision", label: "Reading images", tip: "Photos, screenshots, scanned pages, charts" },
+  { key: "image", label: "Creating images", tip: "Pictures from a description, with 🎨 Image on (uses the image engine)" },
+];
+function bestAt(x) {
+  if (x.image) return ["image"];
+  const t = [];
+  if (x.gpuScore > 0 || x.cpuScore > 0) t.push("chat");
+  if (x.codingScore) t.push("coding");
+  if (x.mmproj) t.push("vision");
+  return t;
+}
+/// Model roles: which model is used for each kind of task.
+const ROLES = [
+  { key: "chat", label: "Chat", icon: "💬", setting: "model", rec: "recommendedModel", help: "Ordinary chats" },
+  { key: "coding", label: "Coding", icon: "⌨️", setting: "codingModel", rec: "recommendedCoding", help: "Chats with </> Code on" },
+  { key: "vision", label: "Reading images", icon: "🖼️", setting: "visionModel", rec: "recommendedVision", help: "Chats with images or screenshots" },
+  { key: "image", label: "Creating images", icon: "🎨", setting: "imageModel", rec: "recommendedImage", help: "Messages with 🎨 Image on" },
+];
+
+const modelName = (id) => [...ui.overview.models, ...ui.overview.imageModels].find((m) => m.model.id === id)?.model.name || id;
+const canSee = (id) => !!ui.overview.models.find((m) => m.model.id === id)?.vision;
+
+/// The model a role actually uses (an unset role falls back to the chat model).
+function roleModel(role) {
+  const s = ui.overview.settings;
+  const own = s[role.setting];
+  if (own || role.key === "chat" || role.key === "image") return own || null;
+  if (role.key === "vision") return s.model && canSee(s.model) ? s.model : null;
+  return s.model || null;
+}
+
+function roleNames(id) {
+  return ROLES.filter((r) => roleModel(r) === id).map((r) => r.label);
+}
+
+function renderRoles() {
+  const ov = ui.overview;
+  const installed = ov.models.filter((m) => m.installed);
+  const intro = `<p class="muted small">Lychnos uses the right model for each chat. Usually only one fits in memory, so when a chat
+    needs a different model Lychnos loads it first, which takes a few seconds to a minute.</p>`;
+  if (!installed.length) { $("#roles").innerHTML = intro + `<p class="muted small"><b>Download a model in “Models” below first.</b></p>`; return; }
+  const tiles = ROLES.map((r) => {
+    const current = ov.settings[r.setting] || "";
+    const choices = r.key === "image" ? ov.imageModels.filter((m) => m.installed) : installed.filter((m) => r.key !== "vision" || m.vision);
+    const chatSees = ov.settings.model && canSee(ov.settings.model);
+    const same = r.key === "chat" ? "" : r.key === "image" ? (current ? "" : `<option value="">${choices.length ? "Choose…" : "None yet: download one in “Models” below"}</option>`) : `<option value="">Same as chat model${r.key === "vision" && !chatSees ? " (it can't see images)" : ""}</option>`;
+    const opts = same + choices.map((m) => `<option value="${esc(m.model.id)}" ${m.model.id === current ? "selected" : ""}>${esc(m.model.name)}</option>`).join("");
+    const recId = ov[r.rec];
+    let rec = `<span class="muted">${roleModel(r) ? "✓ Best choice for this PC" : ""}</span>`;
+    if (recId && recId !== roleModel(r)) {
+      const rm = (r.key === "image" ? ov.imageModels : ov.models).find((m) => m.model.id === recId);
+      const ready = rm && rm.installed && (r.key !== "vision" || rm.vision);
+      const size = !rm ? 0 : r.key === "image" ? rm.downloadGb : Math.round((rm.model.downloadGb + (r.key === "vision" && rm.model.mmproj ? rm.model.mmproj.downloadGb : 0)) * 10) / 10;
+      const dl = r.key === "image" ? "data-download-image" : "data-download-model";
+      rec = `<span>Best for this PC: <b>${esc(modelName(recId))}</b></span>`
+        + (ready ? `<button class="btn small" data-role="${r.key}" data-role-model="${esc(recId)}">Use</button>`
+          : rm && !rm.busy ? `<button class="btn small" ${dl}="${esc(recId)}">Download · ${size} GB</button>` : "");
+    } else if (!recId) rec = "";
+    return `<section class="role-tile task-${r.key}">
+      <header><span class="eg-icon">${r.icon}</span><div><b>${esc(r.label)}</b><div class="muted small">${esc(r.help)}</div></div></header>
+      <div class="role-body"><select data-role-select="${r.key}">${r.key === "chat" && !current ? `<option value="">Choose…</option>` : ""}${opts}</select>
+        ${rec ? `<div class="role-rec">${rec}</div>` : ""}</div></section>`;
+  }).join("");
+  $("#roles").innerHTML = intro + `<div class="role-tiles">${tiles}</div>`;
+}
+
+async function setRole(role, id) {
+  if (role === "chat" || role === "image") { if (!id) return; }
+  if (role === "chat") await call("select_model", { id });
+  else await call("set_role_model", { role, id: id || null });
+}
+
+$("#roles").addEventListener("change", async (e) => {
+  const sel = e.target.closest("[data-role-select]");
+  if (!sel) return;
+  try { await setRole(sel.dataset.roleSelect, sel.value); } catch { /* shown by call() */ }
+  refresh();
+});
+
+// Keep "Other builds" open or closed across re-renders ("toggle" doesn't bubble, so listen while capturing).
+$("#view-setup").addEventListener("toggle", (e) => {
+  const d = e.target.closest?.("[data-builds]");
+  if (d) d.open ? ui.openBuilds.add(d.dataset.builds) : ui.openBuilds.delete(d.dataset.builds);
+}, true);
 
 // Setup buttons (event delegation, so re-rendering keeps them working)
 $("#view-setup").addEventListener("click", async (e) => {
@@ -301,6 +500,7 @@ $("#view-setup").addEventListener("click", async (e) => {
   if (!t) return;
   const d = t.dataset;
   try {
+    if (d.modelFilter) { ui.modelFilter = d.modelFilter; renderSetup(); return; }
     if (d.cancel) { await call("cancel_task", { task: d.cancel }); return; }
     if (d.installEngine) {
       const p = invoke("install_engine", { id: d.installEngine });
@@ -316,6 +516,18 @@ $("#view-setup").addEventListener("click", async (e) => {
       await downloadModel(m.model.id, m.model.name);
     }
     if (d.useModel) await call("select_model", { id: d.useModel });
+    if (d.roleModel) await setRole(d.role, d.roleModel);
+    if (d.downloadImage) {
+      const m = ui.overview.imageModels.find((x) => x.model.id === d.downloadImage);
+      if (m.fit === "tooBig" && !(await confirmBox(`${m.model.name} is probably too big for this PC (${m.fitNote}). Download anyway?`, "Download"))) return;
+      const p = invoke("download_image_model", { id: m.model.id });
+      setTimeout(refresh, 300);
+      await p.then(() => toast(`${m.model.name} downloaded and verified.`)).catch((err) => { if (String(err) !== "Cancelled") toast(String(err), true); });
+    }
+    if (d.useImage) await call("set_role_model", { role: "image", id: d.useImage });
+    if (d.deleteImage && (await confirmBox("Delete this image model from the PC? You can download it again later.")))
+      await call("delete_image_model", { id: d.deleteImage });
+    if (d.verifyModel) await verifyModel(d.verifyModel);
     if (d.deleteModel) {
       const m = ui.overview.models.find((x) => x.model.id === d.deleteModel);
       const text = m && m.model.custom
@@ -333,6 +545,19 @@ async function downloadModel(id, name) {
   setTimeout(refresh, 300);
   await p.then(() => toast(`${name} downloaded and verified.`))
     .catch((err) => { if (String(err) !== "Cancelled") toast(String(err), true); });
+}
+
+async function verifyModel(id) {
+  const m = ui.overview.models.find((x) => x.model.id === id);
+  const name = m ? m.model.name : "The model";
+  const p = invoke("verify_model", { id });
+  setTimeout(refresh, 300);
+  let ok;
+  try { ok = await p; } catch (err) { if (String(err) !== "Cancelled") toast(String(err), true); return; }
+  if (ok) { toast(`✓ ${name} is intact: it matches the fingerprint published by its source.`); return; }
+  await refresh();
+  if (await confirmBox(`${name} did not match its published fingerprint: the file was damaged or changed, so it was deleted. Download it again now?`, "Download again"))
+    await downloadModel(id, name);
 }
 
 // ------------------------------------------------------------------ add a model from Hugging Face
@@ -356,7 +581,8 @@ $("#hf-form").onsubmit = async (e) => {
 function renderHfResults(r) {
   const head = `<div class="hf-head"><b>${esc(r.repo)}</b> · License: <a href="https://huggingface.co/${esc(r.repo)}">${esc(r.license || "see the model page")}</a>
     <div class="muted small">Pick a size. Smaller files are faster and need less memory; larger ones are a bit smarter.
-    ${r.splitFilesSkipped ? ` ${r.splitFilesSkipped} very large files split into parts are not shown (not supported yet).` : ""}</div></div>`;
+    ${r.splitFilesSkipped ? ` ${r.splitFilesSkipped} very large files split into parts are not shown (not supported yet).` : ""}
+    ${r.mmproj && r.revision ? ` This model can also see images (adds ${r.mmproj.downloadGb} GB).` : ""}</div></div>`;
   const rows = r.files.map((f) => {
     const badges = (f.recommended ? `<span class="badge rec">Recommended</span>` : "")
       + (f.addedAs ? `<span class="badge">Already added</span>` : "");
@@ -543,15 +769,27 @@ $("#uninstall-all").onclick = async () => {
 // ------------------------------------------------------------------ chats
 
 async function loadChats() {
-  const list = await call("list_chats");
+  const query = $("#chat-search").value.trim();
+  const list = await call(query ? "search_chats" : "list_chats", query ? { query } : {});
+  if (query !== $("#chat-search").value.trim()) return; // a newer search is on its way
   $("#chats").innerHTML = list.length
     ? list.map((c) => `<div class="chat-item ${c.id === ui.chatId ? "active" : ""}" data-id="${esc(c.id)}">
         <span class="title" title="${esc(c.title)}">${esc(c.title)}</span>
         <button class="icon-btn" data-rename title="Rename">✎</button>
         <button class="icon-btn" data-export title="Export as Markdown">⤓</button>
-        <button class="icon-btn" data-del title="Delete">✕</button></div>`).join("")
-    : `<div class="empty">No chats yet.</div>`;
+        <button class="icon-btn" data-del title="Delete">✕</button>
+        ${c.snippet ? `<div class="snippet">${esc(c.snippet)}</div>` : ""}</div>`).join("")
+    : `<div class="empty">${query ? "No chats match." : "No chats yet."}</div>`;
 }
+
+let chatSearchTimer = null;
+$("#chat-search").addEventListener("input", () => {
+  clearTimeout(chatSearchTimer);
+  chatSearchTimer = setTimeout(loadChats, 200);
+});
+$("#chat-search").addEventListener("keydown", (e) => {
+  if (e.key === "Escape") { e.target.value = ""; loadChats(); }
+});
 
 $("#chats").addEventListener("click", async (e) => {
   const item = e.target.closest(".chat-item");
@@ -588,6 +826,8 @@ $("#new-chat").onclick = () => { if (!ui.generating) { showChat(null); switchVie
 async function showChat(id) {
   ui.chatId = id;
   ui.chat = id ? await call("get_chat", { id }) : null;
+  ui.coding = !!ui.chat?.coding;
+  renderCodeToggle();
   renderMessages();
   document.querySelectorAll(".chat-item").forEach((el) => el.classList.toggle("active", el.dataset.id === id));
   $("#input").focus();
@@ -599,7 +839,9 @@ function messageEl(m) {
   const bubble = document.createElement("div");
   bubble.className = "bubble";
   if (m.role === "user") {
+    if (m.attachments && m.attachments.length) wrap.appendChild(attachmentsEl(m.attachments, m.chatId));
     bubble.textContent = m.content;
+    if (!m.content) bubble.classList.add("hidden");
   } else {
     if (m.tools && m.tools.length) bubble.appendChild(toolsEl(m.tools));
     if (m.reasoning) {
@@ -612,11 +854,160 @@ function messageEl(m) {
       det.appendChild(body);
       bubble.appendChild(det);
     }
+    if (m.attachments && m.attachments.length) bubble.appendChild(createdImagesEl(m.attachments, m.chatId));
     bubble.appendChild(md(m.content));
+    if (m.stats) {
+      const meta = document.createElement("div");
+      meta.className = "msg-meta";
+      meta.textContent = `${m.stats.tokens} tokens · ${m.stats.tokensPerSecond} tokens/s`;
+      meta.title = "How fast the AI wrote this answer on this PC (thinking included)";
+      bubble.appendChild(meta);
+    }
   }
   wrap.appendChild(bubble);
   return wrap;
 }
+
+/// Images Lychnos created, shown large. Click opens the image in the PC's own viewer.
+function createdImagesEl(list, chatId) {
+  const box = document.createElement("div");
+  box.className = "created-images";
+  for (const a of list.filter((x) => x.kind === "image")) {
+    const img = document.createElement("img");
+    img.alt = a.name;
+    img.title = "Click to open (you can save or print it from there)";
+    if (chatId) invoke("created_image", { chatId, id: a.id }).then((u) => { if (u.startsWith("data:image/png;base64,")) img.src = u; }).catch(() => {});
+    img.onclick = () => call("open_attachment", { chatId, id: a.id }).catch(() => {});
+    box.appendChild(img);
+  }
+  return box;
+}
+
+function attInfo(a) {
+  return a.kind === "image" ? "image" : `${a.chars >= 1000 ? Math.round(a.chars / 1000) + "K" : a.chars} characters`;
+}
+
+/// Attachments shown above a sent message. Click opens the file in the PC's own viewer.
+function attachmentsEl(list, chatId) {
+  const box = document.createElement("div");
+  box.className = "msg-atts";
+  for (const a of list) {
+    const el = document.createElement("div");
+    el.className = "att";
+    el.title = a.kind === "image" ? `${a.name} — click to open` : `${a.name} — click to see the text Lychnos read from it`;
+    if (a.kind === "image") {
+      const img = document.createElement("img");
+      img.alt = a.name;
+      if (a.thumb) img.src = a.thumb;
+      else if (chatId) invoke("attachment_thumb", { chatId, id: a.id }).then((u) => { if (u.startsWith("data:image/png;base64,")) img.src = u; }).catch(() => {});
+      el.appendChild(img);
+    } else {
+      el.append("📄 ");
+      const n = document.createElement("span");
+      n.className = "att-name";
+      n.textContent = a.name;
+      const i = document.createElement("span");
+      i.className = "att-info";
+      i.textContent = attInfo(a);
+      el.append(n, i);
+    }
+    if (chatId) el.onclick = () => call("open_attachment", { chatId, id: a.id });
+    box.appendChild(el);
+  }
+  return box;
+}
+
+// ------------------------------------------------------------------ attachments being written
+
+function renderPending() {
+  const box = $("#pending");
+  const any = ui.pending.length + ui.reading > 0;
+  box.classList.toggle("hidden", !any);
+  $("#pending-note").classList.toggle("hidden", !any);
+  const placeholders = Array.from({ length: ui.reading }, () => {
+    const el = document.createElement("div");
+    el.className = "att reading";
+    el.textContent = "⏳ Reading…";
+    return el;
+  });
+  box.replaceChildren(...ui.pending.map((a) => {
+    const el = document.createElement("div");
+    el.className = "att";
+    if (a.kind === "image" && a.thumb && a.thumb.startsWith("data:image/png;base64,")) {
+      const img = document.createElement("img");
+      img.src = a.thumb;
+      img.alt = a.name;
+      el.appendChild(img);
+    } else {
+      el.append("📄 ");
+    }
+    const n = document.createElement("span");
+    n.className = "att-name";
+    n.textContent = a.name;
+    n.title = a.name;
+    const i = document.createElement("span");
+    i.className = "att-info";
+    i.textContent = attInfo(a);
+    const x = document.createElement("button");
+    x.type = "button";
+    x.textContent = "✕";
+    x.title = "Remove";
+    x.onclick = () => { ui.pending = ui.pending.filter((p) => p.id !== a.id); invoke("discard_attachment", { id: a.id }).catch(() => {}); renderPending(); };
+    el.append(n, i, x);
+    return el;
+  }), ...placeholders);
+  const images = ui.pending.some((a) => a.kind === "image");
+  if (images && ui.status.phase === "ready" && !ui.status.vision)
+    toast("The current model can't see images. In Setup, under “Models for each task”, choose one for “Reading images”.", true);
+}
+
+function addAttachments(outcome) {
+  const room = 10 - ui.pending.length;
+  const added = outcome.added.slice(0, Math.max(0, room));
+  for (const extra of outcome.added.slice(added.length)) invoke("discard_attachment", { id: extra.id }).catch(() => {});
+  ui.pending.push(...added);
+  const errors = [...outcome.errors];
+  if (added.length < outcome.added.length) errors.push("At most 10 attachments per message.");
+  if (errors.length) toast(errors.join("\n"), true);
+  renderPending();
+}
+
+$("#attach").onclick = async () => {
+  try { addAttachments(await invoke("pick_attachments")); } catch (e) { toast(String(e), true); }
+};
+
+// Files dropped anywhere on the window (handled by the app itself, which reads them).
+listen("attachments-reading", (e) => {
+  ui.reading = Math.max(0, ui.reading + Number(e.payload || 0));
+  renderPending();
+});
+
+listen("attachments-added", (e) => {
+  switchView("chat");
+  addAttachments(e.payload);
+});
+
+// Pasting an image (e.g. a screenshot) into the message box.
+$("#input").addEventListener("paste", (e) => {
+  const files = [...(e.clipboardData?.items || [])].filter((i) => i.kind === "file" && i.type.startsWith("image/")).map((i) => i.getAsFile());
+  if (!files.length) return;
+  e.preventDefault();
+  ui.reading += files.length;
+  renderPending();
+  for (const f of files) {
+    const done = () => { ui.reading = Math.max(0, ui.reading - 1); renderPending(); };
+    const reader = new FileReader();
+    reader.onload = async () => {
+      try {
+        const added = await invoke("attach_pasted", { name: f.name || "pasted image.png", data: reader.result });
+        ui.reading = Math.max(0, ui.reading - 1);
+        addAttachments({ added: [added], errors: [] });
+      } catch (err) { done(); toast(String(err), true); }
+    };
+    reader.onerror = () => { done(); toast("Couldn't read the pasted image.", true); };
+    reader.readAsDataURL(f);
+  }
+});
 
 const host = (url) => { try { return new URL(url).hostname.replace(/^www\./, ""); } catch { return ""; } };
 
@@ -664,7 +1055,7 @@ function renderMessages() {
       <p>Everything you write stays on this PC.</p></div></div>`;
     return;
   }
-  ui.chat.messages.forEach((m) => box.appendChild(messageEl(m)));
+  ui.chat.messages.forEach((m) => box.appendChild(messageEl({ ...m, chatId: ui.chatId })));
   box.scrollTop = box.scrollHeight;
 }
 
@@ -680,13 +1071,20 @@ $("#composer").onsubmit = async (e) => {
   e.preventDefault();
   if (ui.generating) { invoke("stop_generation"); return; }
   const text = input.value.trim();
-  if (!text || ui.status.phase !== "ready") return;
+  const files = ui.pending;
+  if (ui.imageMode) { if (text) createImage(text); return; }
+  if ((!text && !files.length) || ui.status.phase !== "ready") return;
+  if (ui.reading) { toast("Wait a moment: an attached file is still being read."); return; }
   input.value = "";
   autosize();
+  ui.pending = [];
+  renderPending();
 
   if (!ui.chat) ui.chat = { id: null, title: "", messages: [] };
-  ui.chat.messages.push({ role: "user", content: text });
+  const sentMsg = { role: "user", content: text, attachments: files };
+  ui.chat.messages.push(sentMsg);
   renderMessages();
+  let started = false;
 
   // Live assistant message
   const box = $("#messages");
@@ -710,6 +1108,7 @@ $("#composer").onsubmit = async (e) => {
   const channel = new Channel();
   channel.onmessage = (ev) => {
     if (ev.kind === "started") {
+      started = true;
       if (ui.chatId !== ev.chatId) { ui.chatId = ev.chatId; loadChats(); }
     } else if (ev.kind === "token") live.content += ev.text;
     else if (ev.kind === "reasoning") live.reasoning += ev.text;
@@ -717,6 +1116,13 @@ $("#composer").onsubmit = async (e) => {
       const t = { ...ev.tool, running: ev.running };
       const i = live.tools.findIndex((x) => x.running && x.kind === t.kind && x.input === t.input);
       if (i >= 0) live.tools[i] = t; else live.tools.push(t);
+    } else if (ev.kind === "switching") {
+      // Another model is loading for this chat (model roles); replaced by the answer when it starts.
+      const note = document.createElement("span");
+      note.className = "switching";
+      note.textContent = `Loading ${ev.model} ${ev.reason}… This can take up to a minute.`;
+      el.querySelector(".bubble").replaceChildren(note);
+      return;
     } else if (ev.kind === "error") {
       el.className = "msg assistant error";
       el.querySelector(".bubble").textContent = ev.message;
@@ -727,16 +1133,146 @@ $("#composer").onsubmit = async (e) => {
 
   setGenerating(true);
   try {
-    const id = await invoke("send_message", { chatId: ui.chatId, text, onEvent: channel });
+    const id = await invoke("send_message", { chatId: ui.chatId, text, attachments: files.map((f) => f.id), coding: ui.coding, onEvent: channel });
     ui.chatId = id;
     ui.chat = await invoke("get_chat", { id });
     renderMessages();
   } catch (err) {
     toast(String(err), true);
+    if (!started) {
+      // Refused before anything was saved (e.g. an image for a model that can't see): give the
+      // message and its attachments back, so nothing is lost.
+      ui.chat.messages = ui.chat.messages.filter((m) => m !== sentMsg);
+      if (!ui.chat.messages.length && !ui.chatId) ui.chat = null;
+      renderMessages();
+      input.value = text;
+      autosize();
+      ui.pending = files;
+      renderPending();
+    }
   } finally {
     setGenerating(false);
     loadChats();
   }
+};
+
+// ------------------------------------------------------------------ creating images
+
+function renderImageToggle() {
+  const b = $("#image-toggle");
+  b.classList.toggle("on", ui.imageMode);
+  b.setAttribute("aria-pressed", ui.imageMode);
+  b.title = ui.imageMode
+    ? "Creating an image: your message is the description of the picture. Click to go back to chatting."
+    : "Create an image: your message is the description of the picture. Click to turn on.";
+  $("#image-shape").classList.toggle("hidden", !ui.imageMode);
+  $("#input").placeholder = ui.imageMode
+    ? "Describe the image to create, e.g. “a lighthouse at dusk, watercolour”…"
+    : "Ask Lychnos…  (Enter to send, Shift+Enter for a new line)";
+  renderLock();
+}
+
+$("#image-toggle").onclick = async () => {
+  if (ui.generating) return;
+  const s = ui.overview?.settings;
+  if (!ui.imageMode && s && (!s.imageEngine || !s.imageModel)) {
+    toast("To create images, first install the image engine (Setup → “AI engines”) and an image model (Setup → “Models”).", true);
+    return;
+  }
+  ui.imageMode = !ui.imageMode;
+  renderImageToggle();
+  const chosen = ui.imageMode && ui.overview.imageModels.find((m) => m.model.id === s.imageModel);
+  if (chosen && chosen.fit !== "good")
+    toast(`${chosen.model.name} needs about ${chosen.needGb} GB while it works, which is a lot for this PC (${chosen.fitNote}). Lychnos checks the free memory before each image, and may make it smaller or refuse.`, chosen.fit === "tooBig");
+  // Back to chatting: load the chat model again if it was unloaded for an image.
+  if (!ui.imageMode && ui.status.phase === "stopped" && s?.model) invoke("start_engine").catch(() => {});
+  $("#input").focus();
+};
+
+async function createImage(text) {
+  if (ui.pending.length) { toast("Attachments can't be used to create an image: remove them, or turn off 🎨 Image.", true); return; }
+  input.value = "";
+  autosize();
+  if (!ui.chat) ui.chat = { id: null, title: "", messages: [] };
+  const sentMsg = { role: "user", content: text, attachments: [] };
+  ui.chat.messages.push(sentMsg);
+  renderMessages();
+  let started = false;
+  const box = $("#messages");
+  const el = messageEl({ role: "assistant", content: "" });
+  const bubble = el.querySelector(".bubble");
+  const show = (label, fraction) => {
+    const wrap = document.createElement("div");
+    wrap.className = "image-progress";
+    const t = document.createElement("div");
+    t.className = "switching";
+    t.textContent = label;
+    const track = document.createElement("div");
+    track.className = "track";
+    const fill = document.createElement("div");
+    fill.className = "fill" + (fraction == null ? " indeterminate" : "");
+    if (fraction != null) fill.style.width = `${Math.round(fraction * 100)}%`;
+    track.appendChild(fill);
+    wrap.append(t, track);
+    bubble.replaceChildren(wrap);
+  };
+  show("Starting…", null);
+  box.appendChild(el);
+  box.scrollTop = box.scrollHeight;
+  const channel = new Channel();
+  channel.onmessage = (ev) => {
+    if (ev.kind === "started") {
+      started = true;
+      if (ui.chatId !== ev.chatId) { ui.chatId = ev.chatId; loadChats(); }
+    } else if (ev.kind === "progress") show(ev.text, ev.fraction);
+    else if (ev.kind === "error") { el.className = "msg assistant error"; bubble.textContent = ev.message; }
+  };
+  setGenerating(true);
+  try {
+    const id = await invoke("create_image", { chatId: ui.chatId, prompt: text, shape: $("#image-shape").value, onEvent: channel });
+    ui.chatId = id;
+    ui.chat = await invoke("get_chat", { id });
+    renderMessages();
+  } catch (err) {
+    toast(String(err), true);
+    if (!started) {
+      ui.chat.messages = ui.chat.messages.filter((m) => m !== sentMsg);
+      if (!ui.chat.messages.length && !ui.chatId) ui.chat = null;
+      renderMessages();
+      input.value = text;
+      autosize();
+    } else if (ui.chatId) {
+      // The chat now holds Lychnos's answer saying it couldn't make the image.
+      ui.chat = await invoke("get_chat", { id: ui.chatId }).catch(() => ui.chat);
+      renderMessages();
+    }
+  } finally {
+    setGenerating(false);
+    loadChats();
+  }
+}
+
+// ------------------------------------------------------------------ coding chats
+
+function renderCodeToggle() {
+  const b = $("#code-toggle");
+  b.classList.toggle("on", ui.coding);
+  b.setAttribute("aria-pressed", ui.coding);
+  b.title = ui.coding
+    ? "Coding chat: answered by the model chosen for coding in Setup. Click to turn off for this chat."
+    : "Coding chat: answered by the model chosen for coding in Setup. Click to turn on for this chat.";
+}
+
+$("#code-toggle").onclick = async () => {
+  if (ui.generating) return;
+  ui.coding = !ui.coding;
+  renderCodeToggle();
+  if (ui.chatId) {
+    try { await call("set_chat_coding", { id: ui.chatId, coding: ui.coding }); ui.chat.coding = ui.coding; } catch { /* shown */ }
+  }
+  const s = ui.overview?.settings;
+  if (ui.coding && s && !s.codingModel) toast("Coding chat on. Tip: choose a model for coding in Setup; until then the chat model answers.");
+  $("#input").focus();
 };
 
 // ------------------------------------------------------------------ web search
@@ -745,7 +1281,7 @@ function renderWebToggle() {
   const on = !!ui.overview?.settings.webSearch;
   const b = $("#web-toggle");
   b.classList.toggle("on", on);
-  b.textContent = on ? "🌐 Web: on" : "🌐 Web";
+  b.setAttribute("aria-pressed", on);
   b.title = on
     ? "Web search is ON: the AI may search the internet. Only the search words and pages it opens leave this PC. Click to turn off."
     : "Web search is off: the AI only uses what it already knows. Click to let it search the internet.";
@@ -777,8 +1313,8 @@ $("#search-test").onclick = async () => {
   out.textContent = "Searching…";
   try {
     await saveSearch();
-    const n = await invoke("test_search");
-    out.textContent = n ? `✓ Works (${n} results).` : "The search returned no results.";
+    const [n, via] = await invoke("test_search");
+    out.textContent = n ? `✓ Works (${n} results via ${via}).` : `${via} returned no results.`;
   } catch (e) {
     out.textContent = "✗ " + e;
   }
@@ -788,7 +1324,7 @@ $("#search-test").onclick = async () => {
 function setGenerating(on) {
   ui.generating = on;
   $("#send").textContent = on ? "Stop" : "Send";
-  $("#send").classList.toggle("danger", on);
+  $("#send").classList.toggle("stop", on);
   renderLock();
 }
 

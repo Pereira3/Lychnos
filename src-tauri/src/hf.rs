@@ -127,6 +127,8 @@ pub struct Lookup {
     pub preselect: Option<String>,
     /// Repository version (commit) the listing comes from; files are later downloaded from it.
     pub revision: Option<String>,
+    /// The repository's vision add-on, if it has one (the model can then see images).
+    pub mmproj: Option<models::Projector>,
 }
 
 #[derive(Deserialize)]
@@ -193,6 +195,21 @@ pub async fn lookup(
         .filter(|f| !f.path.rsplit('/').next().unwrap_or("").to_lowercase().starts_with("mmproj"))
         .collect();
     let split_files_skipped = ggufs.iter().filter(|f| SPLIT.is_match(&f.path)).count();
+    // A vision add-on: prefer 16-bit (best size/quality), and only with a published fingerprint.
+    let mmproj = ["f16", "bf16", "f32", ""].iter().find_map(|pref| {
+        files.iter().find(|f| {
+            let name = f.path.rsplit('/').next().unwrap_or("").to_lowercase();
+            f.kind == "file"
+                && name.starts_with("mmproj")
+                && name.ends_with(&format!("{pref}.gguf"))
+                && f.sha256().is_some()
+        })
+    });
+    let mmproj = mmproj.map(|f| models::Projector {
+        file: f.path.clone(),
+        sha256: f.sha256().unwrap_or_default(),
+        download_gb: (f.bytes() as f64 / GB * 10.0).round() / 10.0,
+    });
     let added: Vec<CatalogModel> = models::custom(paths);
 
     let mut out: Vec<HfFile> = ggufs
@@ -242,11 +259,17 @@ pub async fn lookup(
         .file
         .filter(|p| out.iter().any(|f| &f.path == p))
         .or_else(|| link.quant.and_then(|q| out.iter().find(|f| f.quant == q).map(|f| f.path.clone())));
-    Ok(Lookup { repo: repo.clone(), license, files: out, split_files_skipped, preselect, revision: pinned })
+    Ok(Lookup { repo: repo.clone(), license, files: out, split_files_skipped, preselect, revision: pinned, mmproj })
 }
 
 /// Describes one file from a lookup as a custom model.
-pub fn to_model(repo: &str, revision: Option<&str>, license: Option<&str>, f: &HfFile) -> CatalogModel {
+pub fn to_model(
+    repo: &str,
+    revision: Option<&str>,
+    license: Option<&str>,
+    f: &HfFile,
+    mmproj: Option<models::Projector>,
+) -> CatalogModel {
     let short = repo.rsplit('/').next().unwrap_or(repo);
     let short = short.strip_suffix("-GGUF").or_else(|| short.strip_suffix("-gguf")).unwrap_or(short);
     let gb = f.size_bytes as f64 / GB;
@@ -259,12 +282,16 @@ pub fn to_model(repo: &str, revision: Option<&str>, license: Option<&str>, f: &H
         need_gb: f.need_gb,
         gpu_score: 0, // never recommended automatically
         cpu_score: 0,
+        vision_score: None,
+        coding_score: None,
         notes: format!("Added from huggingface.co/{repo}"),
         license: license.unwrap_or("See the model page").to_string(),
         file: Some(f.path.clone()),
         revision: revision.map(str::to_string),
         sha256: f.sha256.clone(),
         custom: true,
+        // Only with a pinned version, like the model file.
+        mmproj: mmproj.filter(|_| revision.is_some()),
     }
 }
 

@@ -9,6 +9,8 @@ Lychnos is built on open-source software. Thank you to their authors.
 | [Tauri](https://github.com/tauri-apps/tauri) and its plugins | Desktop app framework | MIT or Apache-2.0 |
 | [scraper](https://github.com/rust-scraper/scraper) / html5ever | Reading web pages (finding hidden content) | ISC / MIT or Apache-2.0 |
 | [jiff](https://github.com/BurntSushi/jiff) | Dates and times | MIT or Unlicense |
+| [image](https://github.com/image-rs/image) | Reading and re-saving attached and created images | MIT or Apache-2.0 |
+| [pdf-extract](https://github.com/jrmuizel/pdf-extract) / lopdf | Reading text from attached PDFs | MIT |
 | Other Rust crates listed in `src-tauri/Cargo.lock` (tokio, reqwest, serde, regex, zip, sysinfo, windows, sha2, …) | Backend libraries | Mostly MIT and/or Apache-2.0 |
 | [marked](https://github.com/markedjs/marked) 15 (`ui/vendor/marked.js`) | Renders Markdown in chat answers | MIT |
 | [DOMPurify](https://github.com/cure53/DOMPurify) 3 (`ui/vendor/purify.min.js`) | Sanitizes rendered answers | Apache-2.0 or MPL-2.0 |
@@ -30,7 +32,9 @@ The license header of each bundled UI library is kept at the top of its file.
 | Component | Source | License |
 |---|---|---|
 | [llama.cpp](https://github.com/ggml-org/llama.cpp) (`llama-server` and its libraries) | Official GitHub releases | MIT |
+| [stable-diffusion.cpp](https://github.com/leejet/stable-diffusion.cpp) (`sd-cli` and its libraries) | Official GitHub releases | MIT |
 | AI models (Qwen3, Gemma 3, gpt-oss, Mistral Small, or any the user adds) | Hugging Face | Each model has its own license, shown in the Setup tab. Notably, Gemma models are under Google's *Gemma Terms of Use*. |
+| Image models (Z-Image Turbo, Stable Diffusion 1.5) | Hugging Face | Z-Image Turbo: Apache-2.0; Stable Diffusion 1.5: CreativeML OpenRAIL-M (with use restrictions). Shown in the Setup tab. |
 
 Web search uses the search provider the user selects (DuckDuckGo by default) and is subject to that
 provider's terms.

@@ -1,0 +1,15 @@
+{
+  "_help": "Image models for stable-diffusion.cpp (phase 3). Each is one or more files, each pinned to a repository version and SHA-256. part = which engine option the file is for (model, diffusion-model, vae, llm). need_gb = memory needed while creating an image, measured: [at the full size, at the small size]. *_score = preference when recommending (higher wins, 0 = never). steps / cfg_scale / sampler = the model's recommended settings. side = image size in pixels (longest side) with a GPU and on CPU only.",
+  "models": [
+    {"id": "z-image-turbo", "name": "Z-Image Turbo", "notes": "High-quality pictures that follow the description closely, and can write short text in images. About 2 minutes per image on a built-in GPU, less on a graphics card", "license": "Apache-2.0", "license_url": "https://huggingface.co/Tongyi-MAI/Z-Image-Turbo", "need_gb": [12, 7], "gpu_score": 2, "cpu_score": 2, "steps": 8, "cfg_scale": 1.0, "side": [1024, 512],
+     "files": [
+       {"part": "diffusion-model", "repo": "leejet/Z-Image-Turbo-GGUF", "revision": "c61c0e422dc8b541b7548cf33a4ef8302b0f8085", "file": "z_image_turbo-Q4_K.gguf", "sha256": "14b375ab4f226bc5378f68f37e899ef3c2242b8541e61e2bc1aff40976086fbd", "download_gb": 3.86},
+       {"part": "llm", "repo": "unsloth/Qwen3-4B-Instruct-2507-GGUF", "revision": "a06e946bb6b655725eafa393f4a9745d460374c9", "file": "Qwen3-4B-Instruct-2507-Q4_K_M.gguf", "sha256": "3605803b982cb64aead44f6c1b2ae36e3acdb41d8e46c8a94c6533bc4c67e597", "download_gb": 2.5},
+       {"part": "vae", "repo": "Comfy-Org/Z-Image-Turbo", "revision": "6fc90a3b1b653e935a0d175e260736de25b84df5", "file": "split_files/vae/ae.safetensors", "sha256": "afc8e28272cd15db3919bacdb6918ce9c1ed22e96cb12c4d5ed0fba823529e38", "download_gb": 0.34}
+     ]},
+    {"id": "sd15", "name": "Stable Diffusion 1.5", "notes": "Small: for PCs with little memory. Simpler, less accurate pictures; quick on a GPU, about 2 minutes on CPU", "license": "CreativeML OpenRAIL-M", "license_url": "https://huggingface.co/stable-diffusion-v1-5/stable-diffusion-v1-5", "need_gb": [3, 3], "gpu_score": 1, "cpu_score": 1, "steps": 20, "cfg_scale": 7.0, "sampler": "euler_a", "side": [512, 512],
+     "files": [
+       {"part": "model", "repo": "second-state/stable-diffusion-v1-5-GGUF", "revision": "031b5f5df991f511b3f5fa8fed6d99048ababb69", "file": "stable-diffusion-v1-5-pruned-emaonly-Q8_0.gguf", "sha256": "d0555243938c62faeefb4ac93f6c7a053ad373a4290c5256bce229aeb193bf94", "download_gb": 1.76}
+     ]}
+  ]
+}

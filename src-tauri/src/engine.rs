@@ -1,8 +1,8 @@
 //! AI engine builds: which ones exist, which one fits this PC, and installing them.
 //!
-//! Today every build is llama.cpp compiled for a different backend (CPU, Vulkan, CUDA, ...).
-//! Other engines can be added to `BUILDS` later; the rest of the app only needs the
-//! `llama-server.exe`-style OpenAI-compatible server each one provides.
+//! Two engines, each compiled for different backends (CPU, Vulkan, CUDA, ...):
+//! - llama.cpp (`llama-server.exe`) runs the chat models;
+//! - stable-diffusion.cpp (`sd-cli.exe`) creates images (phase 3).
 
 use std::fs;
 use std::io;
@@ -25,67 +25,116 @@ use crate::paths::{write_atomic, Paths};
 pub struct Build {
     pub id: &'static str,
     pub engine: &'static str,
+    /// What it is for: chat models or creating images.
+    pub kind: Kind,
     pub label: &'static str,
     pub backend: &'static str,
     pub uses_gpu: bool,
     pub description: &'static str,
     /// Less tested; never recommended automatically.
     pub experimental: bool,
+    /// GitHub repository the releases come from.
+    #[serde(skip)]
+    repo: &'static str,
+    /// The program Lychnos runs.
+    #[serde(skip)]
+    exe: &'static str,
     #[serde(skip)]
     asset: &'static str,
     #[serde(skip)]
     extra_asset: Option<&'static str>,
 }
 
-/// Regexes match release asset names such as `llama-b12977-bin-win-vulkan-x64.zip`.
+#[derive(Serialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum Kind {
+    Chat,
+    Image,
+}
+
+const LLAMA: &str = "ggml-org/llama.cpp";
+const SD: &str = "leejet/stable-diffusion.cpp";
+
+/// Regexes match release asset names such as `llama-b12977-bin-win-vulkan-x64.zip` or
+/// `sd-master-825c96f-bin-win-vulkan-x64.zip`.
 pub const BUILDS: &[Build] = &[
     Build {
-        id: "llama-cuda12", engine: "llama.cpp", label: "NVIDIA (CUDA 12)", backend: "cuda",
+        id: "llama-cuda12", engine: "llama.cpp", kind: Kind::Chat, repo: LLAMA, exe: "llama-server.exe", label: "NVIDIA (CUDA 12)", backend: "cuda",
         uses_gpu: true, experimental: false,
         description: "Fastest on NVIDIA graphics cards. Works with most NVIDIA drivers.",
         asset: r"^llama-b\d+-bin-win-cuda-12[\d.]*-x64\.zip$",
         extra_asset: Some(r"^cudart-llama-bin-win-cuda-12[\d.]*-x64\.zip$"),
     },
     Build {
-        id: "llama-cuda13", engine: "llama.cpp", label: "NVIDIA (CUDA 13)", backend: "cuda",
+        id: "llama-cuda13", engine: "llama.cpp", kind: Kind::Chat, repo: LLAMA, exe: "llama-server.exe", label: "NVIDIA (CUDA 13)", backend: "cuda",
         uses_gpu: true, experimental: false,
         description: "For recent NVIDIA cards with an up-to-date driver.",
         asset: r"^llama-b\d+-bin-win-cuda-13[\d.]*-x64\.zip$",
         extra_asset: Some(r"^cudart-llama-bin-win-cuda-13[\d.]*-x64\.zip$"),
     },
     Build {
-        id: "llama-vulkan", engine: "llama.cpp", label: "Any GPU (Vulkan)", backend: "vulkan",
+        id: "llama-vulkan", engine: "llama.cpp", kind: Kind::Chat, repo: LLAMA, exe: "llama-server.exe", label: "Any GPU (Vulkan)", backend: "vulkan",
         uses_gpu: true, experimental: false,
         description: "Works on AMD, Intel and NVIDIA graphics, including built-in (integrated) GPUs.",
         asset: r"^llama-b\d+-bin-win-vulkan-x64\.zip$",
         extra_asset: None,
     },
     Build {
-        id: "llama-cpu", engine: "llama.cpp", label: "CPU only", backend: "cpu",
+        id: "llama-cpu", engine: "llama.cpp", kind: Kind::Chat, repo: LLAMA, exe: "llama-server.exe", label: "CPU only", backend: "cpu",
         uses_gpu: false, experimental: false,
         description: "Runs on any PC. Slower, but always works.",
         asset: r"^llama-b\d+-bin-win-cpu-x64\.zip$",
         extra_asset: None,
     },
     Build {
-        id: "llama-rocm", engine: "llama.cpp", label: "AMD (ROCm)", backend: "rocm",
+        id: "llama-rocm", engine: "llama.cpp", kind: Kind::Chat, repo: LLAMA, exe: "llama-server.exe", label: "AMD (ROCm)", backend: "rocm",
         uses_gpu: true, experimental: true,
         description: "AMD's own GPU platform. Can be faster than Vulkan on supported Radeon cards.",
         asset: r"^llama-b\d+-bin-win-rocm-[\d.]+-x64\.zip$",
         extra_asset: None,
     },
     Build {
-        id: "llama-sycl", engine: "llama.cpp", label: "Intel GPU (SYCL)", backend: "sycl",
+        id: "llama-sycl", engine: "llama.cpp", kind: Kind::Chat, repo: LLAMA, exe: "llama-server.exe", label: "Intel GPU (SYCL)", backend: "sycl",
         uses_gpu: true, experimental: true,
         description: "Intel's GPU platform for Arc graphics.",
         asset: r"^llama-b\d+-bin-win-sycl-x64\.zip$",
         extra_asset: None,
     },
     Build {
-        id: "llama-openvino", engine: "llama.cpp", label: "Intel (OpenVINO)", backend: "openvino",
+        id: "llama-openvino", engine: "llama.cpp", kind: Kind::Chat, repo: LLAMA, exe: "llama-server.exe", label: "Intel (OpenVINO)", backend: "openvino",
         uses_gpu: true, experimental: true,
         description: "Intel's AI toolkit for Intel CPUs, GPUs and NPUs.",
         asset: r"^llama-b\d+-bin-win-openvino-[\d.]+-x64\.zip$",
+        extra_asset: None,
+    },
+    // Image engines (stable-diffusion.cpp). Their ids map to the chat builds' ids ("llama-x" → "sd-x")
+    // for recommendations.
+    Build {
+        id: "sd-cuda12", engine: "stable-diffusion.cpp", kind: Kind::Image, repo: SD, exe: "sd-cli.exe",
+        label: "NVIDIA (CUDA 12)", backend: "cuda", uses_gpu: true, experimental: false,
+        description: "Fastest on NVIDIA graphics cards.",
+        asset: r"^sd-master-[0-9a-f]+-bin-win-cuda12-x64\.zip$",
+        extra_asset: Some(r"^cudart-sd-bin-win-cu12-x64\.zip$"),
+    },
+    Build {
+        id: "sd-vulkan", engine: "stable-diffusion.cpp", kind: Kind::Image, repo: SD, exe: "sd-cli.exe",
+        label: "Any GPU (Vulkan)", backend: "vulkan", uses_gpu: true, experimental: false,
+        description: "Works on AMD, Intel and NVIDIA graphics, including built-in (integrated) GPUs.",
+        asset: r"^sd-master-[0-9a-f]+-bin-win-vulkan-x64\.zip$",
+        extra_asset: None,
+    },
+    Build {
+        id: "sd-cpu", engine: "stable-diffusion.cpp", kind: Kind::Image, repo: SD, exe: "sd-cli.exe",
+        label: "CPU only", backend: "cpu", uses_gpu: false, experimental: false,
+        description: "Runs on any PC, but creating an image can take several minutes.",
+        asset: r"^sd-master-[0-9a-f]+-bin-win-cpu-x64\.zip$",
+        extra_asset: None,
+    },
+    Build {
+        id: "sd-rocm", engine: "stable-diffusion.cpp", kind: Kind::Image, repo: SD, exe: "sd-cli.exe",
+        label: "AMD (ROCm)", backend: "rocm", uses_gpu: true, experimental: true,
+        description: "AMD's own GPU platform, for supported Radeon cards.",
+        asset: r"^sd-master-[0-9a-f]+-bin-win-rocm-[\d.]+-x64\.zip$",
         extra_asset: None,
     },
 ];
@@ -101,6 +150,17 @@ pub struct Recommendation {
     pub reason: String,
     /// What to try, in order, if the recommended build does not work on this PC.
     pub fallbacks: Vec<String>,
+}
+
+/// The image engine for this PC: the same choice as for chat, with stable-diffusion.cpp's builds.
+pub fn recommend_image(hw: &Hardware) -> Recommendation {
+    let to_sd = |id: &str| id.replacen("llama-", "sd-", 1);
+    let r = recommend(hw);
+    Recommendation {
+        build: to_sd(&r.build),
+        reason: r.reason,
+        fallbacks: r.fallbacks.iter().map(|f| to_sd(f)).filter(|f| find(f).is_some()).collect(),
+    }
 }
 
 pub fn recommend(hw: &Hardware) -> Recommendation {
@@ -151,13 +211,14 @@ pub struct Installed {
 }
 
 impl Installed {
+    /// The program to run: `llama-server.exe` (chat) or `sd-cli.exe` (images).
     pub fn server_exe(&self) -> PathBuf {
-        self.bin_dir.join(server_exe_name())
+        self.bin_dir.join(exe_name(&self.id))
     }
 }
 
-fn server_exe_name() -> &'static str {
-    if cfg!(windows) { "llama-server.exe" } else { "llama-server" }
+fn exe_name(id: &str) -> &'static str {
+    find(id).map_or("llama-server.exe", |b| b.exe)
 }
 
 fn build_dir(paths: &Paths, id: &str) -> PathBuf {
@@ -168,9 +229,10 @@ pub fn installed(paths: &Paths, id: &str) -> Option<Installed> {
     let dir = build_dir(paths, id);
     let text = fs::read_to_string(dir.join("engine.json")).ok()?;
     let mut info: Installed = serde_json::from_str(&text).ok()?;
+    info.id = id.to_string(); // the build is the folder's, whatever the file says
     // Always run the engine from inside its own folder; never trust a path stored in a file
     // (it could point anywhere, e.g. at an old location someone else could create).
-    info.bin_dir = find_file(&dir, server_exe_name())?.parent()?.to_path_buf();
+    info.bin_dir = find_file(&dir, exe_name(id))?.parent()?.to_path_buf();
     Some(info)
 }
 
@@ -206,7 +268,7 @@ impl Asset {
 /// on GitHub is not always a binary release, so recent releases are scanned.)
 async fn find_release(http: &reqwest::Client, build: &Build) -> Result<(String, Vec<Asset>)> {
     let releases: Vec<Release> = http
-        .get("https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=10")
+        .get(format!("https://api.github.com/repos/{}/releases?per_page=10", build.repo))
         .header("Accept", "application/vnd.github+json")
         .send()
         .await
@@ -232,7 +294,7 @@ async fn find_release(http: &reqwest::Client, build: &Build) -> Result<(String, 
             .collect();
         return Ok((rel.tag_name, picked));
     }
-    bail!("no recent llama.cpp release contains a '{}' build", build.label)
+    bail!("no recent {} release contains a '{}' build", build.engine, build.label)
 }
 
 /// Downloads, unpacks and tests a build. On success it is ready to use.
@@ -271,8 +333,7 @@ pub async fn install(
         tokio::task::spawn_blocking(move || unzip(&zp, &st)).await??;
     }
 
-    let exe = find_file(&staging, server_exe_name())
-        .ok_or_else(|| anyhow!("the download does not contain {}", server_exe_name()))?;
+    let exe = find_file(&staging, build.exe).ok_or_else(|| anyhow!("the download does not contain {}", build.exe))?;
     let rel_bin = exe.parent().unwrap().strip_prefix(&staging)?.to_path_buf();
 
     emit(app, &task, "Testing the engine", 0, 0);
@@ -330,7 +391,12 @@ fn unzip(zip_path: &Path, dest: &Path) -> Result<()> {
 fn find_file(dir: &Path, name: &str) -> Option<PathBuf> {
     for entry in fs::read_dir(dir).ok()?.flatten() {
         let p = entry.path();
-        if p.is_dir() {
+        // Links are never followed: the engine must really be inside its own folder.
+        let Ok(ft) = entry.file_type() else { continue };
+        if ft.is_symlink() {
+            continue;
+        }
+        if ft.is_dir() {
             if let Some(found) = find_file(&p, name) {
                 return Some(found);
             }
@@ -341,7 +407,7 @@ fn find_file(dir: &Path, name: &str) -> Option<PathBuf> {
     None
 }
 
-/// Runs `llama-server --list-devices`: proves the engine starts on this PC and returns
+/// Runs `<engine> --list-devices`: proves the engine starts on this PC and returns
 /// the GPUs it can use (empty for the CPU build).
 fn probe(exe: &Path) -> Result<Vec<String>> {
     let mut cmd = Command::new(exe);
@@ -352,7 +418,7 @@ fn probe(exe: &Path) -> Result<Vec<String>> {
     }
     for (k, _) in std::env::vars_os() {
         let u = k.to_string_lossy().to_ascii_uppercase();
-        if u.starts_with("LLAMA_") || u.starts_with("GGML_") {
+        if u.starts_with("LLAMA_") || u.starts_with("GGML_") || u.starts_with("SD_") {
             cmd.env_remove(&k);
         }
     }
@@ -372,7 +438,8 @@ fn probe(exe: &Path) -> Result<Vec<String>> {
         );
     }
     // Device lines look like "  Vulkan0: Intel(R) Arc(TM) Graphics (16384 MiB, 15000 MiB free)"
-    let re = Regex::new(r"^\s*([A-Za-z]+\d+):\s+(.+)$")?;
+    // (llama.cpp) or "Vulkan0<TAB>Intel(R) Arc(TM) Graphics" (stable-diffusion.cpp).
+    let re = Regex::new(r"^\s*([A-Za-z]+\d+)(?::\s+|\t)(.+)$")?;
     Ok(text
         .lines()
         .filter_map(|l| re.captures(l))
@@ -390,4 +457,23 @@ pub fn no_window(cmd: &mut Command) {
     }
     #[cfg(not(windows))]
     let _ = cmd;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn image_builds_match_release_names() {
+        let m = |id: &str, name: &str| Regex::new(find(id).unwrap().asset).unwrap().is_match(name);
+        assert!(m("sd-vulkan", "sd-master-825c96f-bin-win-vulkan-x64.zip"));
+        assert!(m("sd-cuda12", "sd-master-825c96f-bin-win-cuda12-x64.zip"));
+        assert!(m("sd-cpu", "sd-master-825c96f-bin-win-cpu-x64.zip"));
+        assert!(m("sd-rocm", "sd-master-825c96f-bin-win-rocm-10.1.0-x64.zip"));
+        assert!(!m("sd-cpu", "sd-master-825c96f-bin-Linux-Ubuntu-26.04-x86_64.zip"));
+        assert!(Regex::new(find("sd-cuda12").unwrap().extra_asset.unwrap()).unwrap().is_match("cudart-sd-bin-win-cu12-x64.zip"));
+        // Every chat recommendation has an image counterpart.
+        let hw = Hardware { cpu_name: "x".into(), cpu_cores: 8, ram_gb: 16.0, avx2: true, gpus: vec![] };
+        assert_eq!(recommend_image(&hw).build, "sd-cpu");
+    }
 }

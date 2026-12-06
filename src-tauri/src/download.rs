@@ -168,7 +168,7 @@ pub async fn download(
     }
 
     if let Some(expected) = sha256 {
-        let actual = hash_file(app, &part, task, cancel).await?;
+        let actual = hash_file(app, &part, task, "Verifying the download", cancel).await?;
         if !actual.eq_ignore_ascii_case(expected.trim()) {
             let _ = fs::remove_file(&part).await;
             bail!(
@@ -201,11 +201,11 @@ fn free_space(path: &Path) -> Option<u64> {
 
 /// SHA-256 of a file, as lowercase hex, with "Verifying" progress. Runs after the download
 /// (rather than while streaming) so it also covers downloads resumed from an earlier session.
-async fn hash_file(app: &AppHandle, path: &Path, task: &str, cancel: Arc<AtomicBool>) -> Result<String> {
+pub async fn hash_file(app: &AppHandle, path: &Path, task: &str, stage: &str, cancel: Arc<AtomicBool>) -> Result<String> {
     use sha2::{Digest, Sha256};
     use std::io::Read;
 
-    let (app, path, task) = (app.clone(), path.to_path_buf(), task.to_string());
+    let (app, path, task, stage) = (app.clone(), path.to_path_buf(), task.to_string(), stage.to_string());
     tokio::task::spawn_blocking(move || -> Result<String> {
         let mut file = std::fs::File::open(&path)?;
         let total = file.metadata()?.len();
@@ -223,7 +223,7 @@ async fn hash_file(app: &AppHandle, path: &Path, task: &str, cancel: Arc<AtomicB
             hasher.update(&buf[..n]);
             done += n as u64;
             if last.elapsed() >= Duration::from_millis(250) {
-                emit(&app, &task, "Verifying the download", done, total);
+                emit(&app, &task, &stage, done, total);
                 last = Instant::now();
             }
         }

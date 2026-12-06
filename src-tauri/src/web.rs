@@ -90,24 +90,78 @@ fn no_redirect(resp: reqwest::Response, provider: &str) -> Result<reqwest::Respo
     Ok(resp)
 }
 
-pub async fn search(s: &Settings, query: &str) -> Result<Vec<SearchResult>> {
+/// The provider the user chose. There is no automatic fallback: searches only ever go to that one,
+/// so nothing is sent to a search engine (or with a key) the user didn't pick for it.
+fn provider(s: &Settings) -> &'static str {
+    match s.search_provider.as_str() {
+        "brave" => "brave",
+        "searxng" => "searxng",
+        _ => "duckduckgo",
+    }
+}
+
+pub fn provider_label(p: &str) -> &'static str {
+    match p {
+        "brave" => "Brave Search",
+        "searxng" => "SearXNG",
+        _ => "DuckDuckGo",
+    }
+}
+
+/// Recent searches, so a repeated question doesn't search again (fewer requests, and less chance
+/// of DuckDuckGo's temporary "human check").
+const CACHE_TTL: Duration = Duration::from_secs(10 * 60);
+const CACHE_MAX: usize = 64;
+/// When it was searched, the provider that answered, and the results.
+type Cached = (std::time::Instant, &'static str, Vec<SearchResult>);
+static CACHE: LazyLock<std::sync::Mutex<std::collections::HashMap<String, Cached>>> = LazyLock::new(Default::default);
+
+/// Forgets recent searches (used when the search settings change).
+pub fn clear_cache() {
+    CACHE.lock().unwrap().clear();
+}
+
+/// Searches the web with the chosen provider. Returns the results and the provider. If it fails
+/// (blocked, quota used up, offline), the error says why; nothing is tried elsewhere.
+pub async fn search(s: &Settings, query: &str) -> Result<(Vec<SearchResult>, &'static str)> {
     let query = safe_query(query);
     if query.is_empty() {
         bail!("empty search query");
     }
+    let p = provider(s);
+    let key = format!("{p}|{}|{}", s.searxng_url, query.to_lowercase());
+    if let Some((at, p, r)) = CACHE.lock().unwrap().get(&key) {
+        if at.elapsed() < CACHE_TTL {
+            return Ok((r.clone(), *p));
+        }
+    }
+
     let http = search_client();
-    let mut results = match s.search_provider.as_str() {
-        "brave" => brave(http, &s.brave_api_key, &query).await?,
-        "searxng" => searxng(http, &s.searxng_url, &query).await?,
-        _ => duckduckgo(http, &query).await?,
-    };
+    let mut results = match p {
+        "brave" => brave(http, &s.brave_api_key, &query).await,
+        "searxng" => searxng(http, &s.searxng_url, &query).await,
+        _ => duckduckgo(http, &query).await,
+    }?;
     results.truncate(MAX_RESULTS);
     for r in &mut results {
         r.title = crate::untrusted::strip_invisible(&r.title);
         r.snippet = crate::untrusted::strip_invisible(&r.snippet);
     }
-    Ok(results)
+    let mut cache = CACHE.lock().unwrap();
+    cache.retain(|_, (at, _, _)| at.elapsed() < CACHE_TTL);
+    if cache.len() >= CACHE_MAX {
+        if let Some(oldest) = cache.iter().min_by_key(|(_, (at, _, _))| *at).map(|(k, _)| k.clone()) {
+            cache.remove(&oldest);
+        }
+    }
+    cache.insert(key, (std::time::Instant::now(), p, results.clone()));
+    Ok((results, p))
 }
+
+/// DuckDuckGo's temporary block, explained for the user (and the model, which passes it on).
+const DDG_BLOCKED: &str = "DuckDuckGo temporarily blocked searches from this connection (this happens after many \
+searches in a short time). Nothing was sent to any other search engine. Try again in a few minutes, or choose \
+another search provider in Settings";
 
 async fn duckduckgo(http: &reqwest::Client, query: &str) -> Result<Vec<SearchResult>> {
     let resp = http
@@ -118,11 +172,11 @@ async fn duckduckgo(http: &reqwest::Client, query: &str) -> Result<Vec<SearchRes
         .send()
         .await
         .context("cannot reach DuckDuckGo")?;
-    let html = no_redirect(resp, "DuckDuckGo")?
-        .error_for_status()
-        .context("DuckDuckGo refused the search")?
-        .text()
-        .await?;
+    let resp = no_redirect(resp, "DuckDuckGo")?;
+    if matches!(resp.status().as_u16(), 403 | 418 | 429) {
+        bail!(DDG_BLOCKED);
+    }
+    let html = resp.error_for_status().context("DuckDuckGo refused the search")?.text().await?;
 
     static LINK: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r#"(?s)class="result__a"[^>]*href="([^"]+)"[^>]*>(.*?)</a>"#).unwrap());
@@ -146,7 +200,7 @@ async fn duckduckgo(http: &reqwest::Client, query: &str) -> Result<Vec<SearchRes
         })
         .collect();
     if results.is_empty() && html.contains("anomaly") {
-        bail!("DuckDuckGo asked for a human check; try again later or choose another search provider in Settings");
+        bail!(DDG_BLOCKED);
     }
     Ok(results)
 }
@@ -511,7 +565,7 @@ mod tests {
     #[tokio::test]
     #[ignore]
     async fn live_search_and_read() {
-        let results = search(&Settings::default(), "tauri 2 release notes").await.unwrap();
+        let (results, _) = search(&Settings::default(), "tauri 2 release notes").await.unwrap();
         assert!(!results.is_empty());
         for r in &results[..3.min(results.len())] {
             println!("{} | {} | {}", r.title, r.url, r.snippet.chars().take(80).collect::<String>());
@@ -529,5 +583,23 @@ mod tests {
             let _ = percent_decode(odd); // must not panic
         }
         assert_eq!(percent_decode("caf%C3%A9 %aé"), "café %aé");
+    }
+}
+
+#[cfg(test)]
+mod provider_tests {
+    use super::*;
+
+    fn settings(provider_name: &str, brave_key: &str) -> Settings {
+        Settings { search_provider: provider_name.into(), brave_api_key: brave_key.into(), ..Settings::default() }
+    }
+
+    #[test]
+    fn only_the_chosen_provider_is_used() {
+        // A saved Brave key is never used unless Brave is the chosen provider.
+        assert_eq!(provider(&settings("duckduckgo", "key")), "duckduckgo");
+        assert_eq!(provider(&settings("brave", "key")), "brave");
+        assert_eq!(provider(&settings("searxng", "key")), "searxng");
+        assert_eq!(provider(&settings("something-else", "")), "duckduckgo");
     }
 }

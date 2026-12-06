@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use tauri::AppHandle;
 
@@ -29,6 +29,12 @@ pub struct CatalogModel {
     pub gpu_score: u32,
     #[serde(alias = "cpu_score")]
     pub cpu_score: u32,
+    /// Preference for the "Reading images" role, [with a GPU, CPU only]; absent = never recommended.
+    #[serde(default, alias = "vision_score", skip_serializing_if = "Option::is_none")]
+    pub vision_score: Option<[u32; 2]>,
+    /// Preference for the "Coding" role, [with a GPU, CPU only]; absent = never recommended.
+    #[serde(default, alias = "coding_score", skip_serializing_if = "Option::is_none")]
+    pub coding_score: Option<[u32; 2]>,
     #[serde(default)]
     pub notes: String,
     /// The model's own license (e.g. "Apache-2.0", "Gemma Terms of Use"), shown in Setup.
@@ -47,6 +53,19 @@ pub struct CatalogModel {
     /// Added by the user from a Hugging Face link, not part of the built-in list.
     #[serde(default)]
     pub custom: bool,
+    /// For models that can see images: the vision add-on ("multimodal projector") in the same
+    /// repository and version, pinned by SHA-256 like the model itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mmproj: Option<Projector>,
+}
+
+#[derive(Deserialize, Serialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct Projector {
+    pub file: String,
+    pub sha256: String,
+    #[serde(alias = "download_gb")]
+    pub download_gb: f64,
 }
 
 #[derive(Deserialize)]
@@ -147,12 +166,27 @@ pub fn fit(need_gb: f64, hw: &Hardware, build: Option<&Build>) -> (Fit, String) 
     }
 }
 
-/// The best-scoring model that fits comfortably.
-pub fn recommend(hw: &Hardware, build: Option<&Build>) -> Option<String> {
+/// What a model is used for (model roles): each role has its own model and recommendation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Role {
+    Chat,
+    Coding,
+    Vision,
+}
+
+/// The best-scoring built-in model for a role that fits comfortably.
+pub fn recommend(role: Role, hw: &Hardware, build: Option<&Build>) -> Option<String> {
     let gpu = build.is_some_and(|b| b.uses_gpu) && hw.best_gpu().is_some();
     catalog()
         .into_iter()
-        .map(|m| (if gpu { m.gpu_score } else { m.cpu_score }, m))
+        .map(|m| {
+            let pair = match role {
+                Role::Chat => [m.gpu_score, m.cpu_score],
+                Role::Coding => m.coding_score.unwrap_or_default(),
+                Role::Vision => m.vision_score.unwrap_or_default(),
+            };
+            (if gpu { pair[0] } else { pair[1] }, m)
+        })
         .filter(|(score, m)| *score > 0 && fit(m.need_gb, hw, build).0 == Fit::Good)
         .max_by_key(|(score, _)| *score)
         .map(|(_, m)| m.id)
@@ -166,6 +200,29 @@ pub fn is_installed(paths: &Paths, id: &str) -> bool {
     file_path(paths, id).exists()
 }
 
+/// Where the model's vision add-on is kept (IDs contain no dots, so this never clashes with a model).
+pub fn mmproj_path(paths: &Paths, id: &str) -> PathBuf {
+    paths.models().join(format!("{id}.mmproj.gguf"))
+}
+
+/// The model can see images on this PC: it has a vision add-on and it is downloaded.
+pub fn has_vision(paths: &Paths, m: &CatalogModel) -> bool {
+    m.mmproj.is_some() && mmproj_path(paths, &m.id).exists()
+}
+
+/// Files to check with "Verify": the model and, when downloaded, its vision add-on, with their
+/// pinned fingerprints.
+pub fn pinned_files(paths: &Paths, m: &CatalogModel) -> Vec<(PathBuf, Option<String>)> {
+    let mut v = vec![(file_path(paths, &m.id), m.sha256.clone())];
+    if let Some(p) = &m.mmproj {
+        let path = mmproj_path(paths, &m.id);
+        if path.exists() {
+            v.push((path, Some(p.sha256.clone())));
+        }
+    }
+    v
+}
+
 /// Bytes already downloaded of an unfinished download (it resumes from there).
 pub fn partial_bytes(paths: &Paths, id: &str) -> u64 {
     std::fs::metadata(paths.models().join(format!("{id}.gguf.part")))
@@ -175,7 +232,8 @@ pub fn partial_bytes(paths: &Paths, id: &str) -> u64 {
 
 /// Deletes the model's file (and, for a model the user added, its description, so it leaves the list).
 pub fn delete(paths: &Paths, id: &str) -> Result<()> {
-    for p in [file_path(paths, id), paths.models().join(format!("{id}.gguf.part")), sidecar(paths, id)] {
+    let extra = [mmproj_path(paths, id), paths.models().join(format!("{id}.mmproj.gguf.part"))];
+    for p in [file_path(paths, id), paths.models().join(format!("{id}.gguf.part")), sidecar(paths, id)].into_iter().chain(extra) {
         if p.exists() {
             std::fs::remove_file(&p).with_context(|| format!("cannot delete {}", p.display()))?;
         }
@@ -255,26 +313,57 @@ pub async fn download(
 ) -> Result<()> {
     let m = find(paths, id).ok_or_else(|| anyhow!("unknown model '{id}'"))?;
     let task = format!("model:{id}");
-    download::emit(app, &task, "Finding the file", 0, 0);
+    // Already downloaded (e.g. only the vision add-on is missing): keep it.
+    if !is_installed(paths, id) {
+        download_model_file(app, http, paths, &m, &task, cancel.clone()).await?;
+    }
+    if let Some(p) = &m.mmproj {
+        let dest = mmproj_path(paths, id);
+        if !dest.exists() {
+            let rev = pinned_revision(&m).ok_or_else(|| anyhow!("the vision add-on is not pinned to a version"))?;
+            let url = format!("https://huggingface.co/{}/resolve/{rev}/{}", m.repo, p.file);
+            download::download(app, http, &url, &dest, &task, "Downloading image support", Some(&p.sha256), cancel).await?;
+            let mut magic = [0u8; 4];
+            let ok = std::fs::File::open(&dest).and_then(|mut f| std::io::Read::read_exact(&mut f, &mut magic)).is_ok();
+            if !ok || &magic != b"GGUF" {
+                let _ = std::fs::remove_file(&dest);
+                bail!("the downloaded vision add-on is not a usable file; it was deleted");
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The repository version a model is pinned to, if it is a valid commit id.
+fn pinned_revision(m: &CatalogModel) -> Option<&str> {
+    m.revision.as_deref().filter(|r| r.len() == 40 && r.chars().all(|c| c.is_ascii_hexdigit()))
+}
+
+async fn download_model_file(
+    app: &AppHandle,
+    http: &reqwest::Client,
+    paths: &Paths,
+    m: &CatalogModel,
+    task: &str,
+    cancel: Arc<AtomicBool>,
+) -> Result<()> {
+    let id = m.id.as_str();
+    download::emit(app, task, "Finding the file", 0, 0);
     let (url, sha256) = match &m.file {
         // Pinned: the exact file, version and fingerprint are in the catalog (built-in models) or
         // were recorded when the user added the model.
         Some(f) => {
-            let rev = m
-                .revision
-                .as_deref()
-                .filter(|r| r.len() == 40 && r.chars().all(|c| c.is_ascii_hexdigit()))
-                .unwrap_or("main");
+            let rev = pinned_revision(m).unwrap_or("main");
             (format!("https://huggingface.co/{}/resolve/{rev}/{}", m.repo, f), m.sha256.clone())
         }
-        None => resolve_url(http, &m).await?,
+        None => resolve_url(http, m).await?,
     };
     // Never use a file that can't be verified.
     let sha256 = sha256.ok_or_else(|| {
         anyhow!("Hugging Face publishes no fingerprint for this file, so it can't be verified; it was not downloaded")
     })?;
     let dest = file_path(paths, id);
-    download::download(app, http, &url, &dest, &task, "Downloading", Some(&sha256), cancel).await?;
+    download::download(app, http, &url, &dest, task, "Downloading", Some(&sha256), cancel).await?;
 
     // Make sure it really is a model file the engine can read (not, say, an error page).
     let check = dest.clone();

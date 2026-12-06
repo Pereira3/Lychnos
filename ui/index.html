@@ -48,15 +48,29 @@
       <section id="view-chat" class="view">
         <aside class="chat-list">
           <button id="new-chat" class="btn primary wide">+ New chat</button>
+          <input id="chat-search" type="search" placeholder="Search chats…" spellcheck="false" autocomplete="off" />
           <div id="chats"></div>
         </aside>
         <div class="chat-main">
           <div id="messages"></div>
           <div id="lock" class="lock hidden"></div>
+          <div id="pending" class="pending hidden"></div>
+          <p id="pending-note" class="pending-note hidden">Attached files are only read, never run, and are opened in an isolated helper with no network or access to your files. Their content isn't checked by Lychnos: text inside a file can try to mislead the AI, so be careful with files from unknown sources.</p>
           <form id="composer">
-            <button id="web-toggle" type="button" class="btn web-toggle" title="Web search is off: the AI only uses what it already knows. Click to let it search the internet.">🌐 Web</button>
-            <textarea id="input" rows="1" placeholder="Ask Lychnos…  (Enter to send, Shift+Enter for a new line)"></textarea>
-            <button id="send" class="btn primary" type="submit">Send</button>
+            <div class="composer-box">
+              <textarea id="input" rows="1" placeholder="Ask Lychnos…  (Enter to send, Shift+Enter for a new line)"></textarea>
+              <div class="composer-bar">
+                <div class="composer-tools">
+                  <button id="attach" type="button" class="chip" title="Attach files or images (or drop them on the window, or paste an image).&#10;&#10;Attached files are only read, never run, and are opened in an isolated helper with no network or access to your files. Their content isn't checked by Lychnos: text inside a file can try to mislead the AI, so be careful with files from unknown sources.">📎 Attach</button>
+                  <span class="chip-sep"></span>
+                  <button id="code-toggle" type="button" class="chip" aria-pressed="false" title="Coding chat: answered by the model chosen for coding in Setup. Click to turn on for this chat.">&lt;/&gt; Code</button>
+                  <button id="image-toggle" type="button" class="chip" aria-pressed="false" title="Create an image: your message is the description of the picture. Click to turn on.">🎨 Image</button>
+                  <select id="image-shape" class="chip image-shape hidden" title="Shape of the image"><option value="square">Square</option><option value="wide">Wide</option><option value="tall">Tall</option></select>
+                  <button id="web-toggle" type="button" class="chip" aria-pressed="false" title="Web search is off: the AI only uses what it already knows. Click to let it search the internet.">🌐 Web</button>
+                </div>
+                <button id="send" class="btn primary send-btn" type="submit">Send</button>
+              </div>
+            </div>
           </form>
         </div>
       </section>
@@ -70,18 +84,35 @@
             <div id="hw"></div>
           </div>
           <div class="card">
-            <h2>1. AI engine</h2>
-            <p class="muted small">The engine is the program that runs AI models. Different builds use different hardware.</p>
-            <div id="engine-rec"></div>
-            <div id="engines"></div>
+            <h2>Models for each task</h2>
+            <div id="roles"></div>
           </div>
           <div class="card">
-            <h2>2. Model</h2>
+            <h2>AI engines</h2>
+            <p class="muted small">An engine is the program that runs AI models. Lychnos uses two, because text models and
+              image models work in completely different ways.</p>
+            <div class="engine-groups">
+              <section class="engine-group text">
+                <header><span class="eg-icon">💬</span><div><b>Text engine</b><div class="muted small">Chat, coding, reading files and images</div></div></header>
+                <div id="engine-rec"></div>
+                <div id="engines"></div>
+              </section>
+              <section class="engine-group image">
+                <header><span class="eg-icon">🎨</span><div><b>Image engine</b><div class="muted small">Creating images · optional</div></div></header>
+                <div id="image-engine-rec"></div>
+                <div id="image-engines"></div>
+              </section>
+            </div>
+          </div>
+          <div class="card">
+            <h2>Models</h2>
             <p class="muted small">The model is the AI itself. Bigger models are smarter but need more memory and are slower.
               Only one is loaded at a time.</p>
+            <div id="model-filter" class="model-filter"></div>
+            <div id="image-memory-note"></div>
             <div id="models"></div>
             <div class="add-model">
-              <h3>Add another model from Hugging Face</h3>
+              <h3>Add another text model from Hugging Face</h3>
               <p class="muted small">Paste the link of a model in GGUF format, for example
                 <code>https://huggingface.co/bartowski/Llama-3.2-3B-Instruct-GGUF</code>.
                 Lychnos lists the available sizes and how well each one fits this PC.</p>
@@ -117,6 +148,9 @@
             <p class="muted small">When the 🌐 Web button in the chat is on, the AI can search the internet and read pages.
               Only the search words and the pages it opens leave this PC — never your chats or files. It is off by default,
               and it can only open public websites (not this PC or your local network).</p>
+            <p class="muted small">Searches only ever go to the provider chosen here. If it fails (for example DuckDuckGo
+              temporarily blocking searches after many in a short time, or a Brave quota running out), the chat says so
+              and nothing is sent anywhere else. Recent searches are reused for 10 minutes, which also makes blocks less likely.</p>
             <label class="row">
               <span>Search provider</span>
               <select id="search-provider">

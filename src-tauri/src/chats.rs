@@ -29,7 +29,28 @@ pub struct Message {
     /// Web searches and pages read while answering.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tools: Vec<ToolUse>,
+    /// How fast the engine wrote the answer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stats: Option<Stats>,
+    /// Files and images the user attached to this message.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<crate::attach::Attachment>,
     pub created: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct Stats {
+    /// Tokens the model wrote (all rounds, thinking included).
+    pub tokens: u64,
+    pub tokens_per_second: f64,
+}
+
+impl Stats {
+    /// From the per-round totals reported by the engine; None when it reported nothing.
+    fn from_totals(tokens: u64, ms: f64) -> Option<Stats> {
+        (tokens > 0 && ms > 0.0).then(|| Stats { tokens, tokens_per_second: (tokens as f64 * 1000.0 / ms * 10.0).round() / 10.0 })
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -39,6 +60,9 @@ pub struct Chat {
     pub title: String,
     pub created: String,
     pub updated: String,
+    /// A coding chat: answered by the coding model (model roles).
+    #[serde(default)]
+    pub coding: bool,
     pub messages: Vec<Message>,
 }
 
@@ -48,6 +72,9 @@ pub struct ChatSummary {
     pub id: String,
     pub title: String,
     pub updated: String,
+    /// For search results: the text around the first match.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub snippet: Option<String>,
 }
 
 /// Local time as RFC 3339, e.g. "2026-12-04T15:01:02+00:00" (sortable as text).
@@ -62,15 +89,81 @@ fn valid_id(id: &str) -> Result<()> {
     Ok(())
 }
 
-fn chat_dir(paths: &Paths, id: &str) -> Result<PathBuf> {
+pub(crate) fn chat_dir(paths: &Paths, id: &str) -> Result<PathBuf> {
     valid_id(id)?;
     Ok(paths.chats().join(id))
+}
+
+/// Whether a message brings images (`.0`) and whether the chat already has some (`.1`): then a
+/// model that can see images is wanted (model roles).
+pub fn images_in(paths: &Paths, chat_id: Option<&str>, attachment_ids: &[String]) -> Result<(bool, bool)> {
+    let new = crate::attach::pending(paths, attachment_ids)?.iter().any(|a| a.kind == "image");
+    let old = match chat_id {
+        // Images the user attached (not the ones Lychnos created, which the chat model doesn't need to see).
+        Some(id) => load(paths, id)?.messages.iter().filter(|m| m.role == "user").flat_map(|m| &m.attachments).any(|a| a.kind == "image"),
+        None => false,
+    };
+    Ok((new, old))
+}
+
+/// Creating an image: saves the user's description as a message (in a new chat if needed).
+pub fn add_image_request(paths: &Paths, chat_id: Option<String>, prompt: &str) -> Result<Chat> {
+    let mut chat = match chat_id {
+        Some(id) => load(paths, &id)?,
+        None => new_chat(),
+    };
+    if chat.messages.is_empty() {
+        chat.title = title_from(prompt);
+    }
+    chat.messages.push(Message {
+        role: "user".into(),
+        content: prompt.into(),
+        reasoning: None,
+        model: None,
+        tools: vec![],
+        stats: None,
+        attachments: vec![],
+        created: now(),
+    });
+    chat.updated = now();
+    save(paths, &chat)?;
+    Ok(chat)
+}
+
+/// The created image, as Lychnos's answer.
+pub fn add_created_image(paths: &Paths, chat: &mut Chat, text: String, model: &str, image: crate::attach::Attachment) -> Result<()> {
+    add_reply(paths, chat, text, Some(model.into()), vec![image])
+}
+
+/// Creating an image failed or was stopped: says so as Lychnos's answer.
+pub fn add_image_failure(paths: &Paths, chat: &mut Chat, message: &str) -> Result<()> {
+    add_reply(paths, chat, message.into(), None, vec![])
+}
+
+/// Adds an answer to the chat as it is saved now (an image takes minutes: the user may have renamed the
+/// chat or turned Code on or off meanwhile, and those changes are kept).
+fn add_reply(paths: &Paths, chat: &mut Chat, content: String, model: Option<String>, attachments: Vec<crate::attach::Attachment>) -> Result<()> {
+    if let Ok(saved) = load(paths, &chat.id) {
+        *chat = saved;
+    }
+    chat.messages.push(Message {
+        role: "assistant".into(),
+        content,
+        reasoning: None,
+        model,
+        tools: vec![],
+        stats: None,
+        attachments,
+        created: now(),
+    });
+    chat.updated = now();
+    save(paths, chat)
 }
 
 pub fn new_chat() -> Chat {
     let t = jiff::Zoned::now();
     let id = format!("{}-{:04x}", t.strftime("%Y%m%d-%H%M%S"), (t.subsec_nanosecond() / 1000) & 0xffff);
-    Chat { id, title: "New chat".into(), created: now(), updated: now(), messages: vec![] }
+    Chat { id, title: "New chat".into(), created: now(), updated: now(), coding: false, messages: vec![] }
 }
 
 pub fn list(paths: &Paths) -> Vec<ChatSummary> {
@@ -78,10 +171,55 @@ pub fn list(paths: &Paths) -> Vec<ChatSummary> {
     let mut chats: Vec<ChatSummary> = entries
         .flatten()
         .filter_map(|e| load_file(&e.path().join("chat.json")).ok())
-        .map(|c| ChatSummary { id: c.id, title: c.title, updated: c.updated })
+        .map(|c| ChatSummary { id: c.id, title: c.title, updated: c.updated, snippet: None })
         .collect();
     chats.sort_by(|a, b| b.updated.cmp(&a.updated));
     chats
+}
+
+/// Chats whose title or messages contain `query` (ignoring case), newest first, each with the
+/// text around the first match.
+pub fn search(paths: &Paths, query: &str) -> Vec<ChatSummary> {
+    let q: String = query.trim().chars().take(200).collect::<String>().to_lowercase();
+    if q.is_empty() {
+        return list(paths);
+    }
+    let Ok(entries) = fs::read_dir(paths.chats()) else { return vec![] };
+    let mut found: Vec<ChatSummary> = entries
+        .flatten()
+        .filter_map(|e| load_file(&e.path().join("chat.json")).ok())
+        .filter_map(|c| {
+            let snippet = c.messages.iter().find_map(|m| snippet_around(&m.content, &q));
+            if snippet.is_none() && !c.title.to_lowercase().contains(&q) {
+                return None;
+            }
+            Some(ChatSummary { id: c.id, title: c.title, updated: c.updated, snippet })
+        })
+        .collect();
+    found.sort_by(|a, b| b.updated.cmp(&a.updated));
+    found.truncate(100);
+    found
+}
+
+/// About 140 characters of `text` around the first match of `q` (already lowercase), on one line.
+fn snippet_around(text: &str, q: &str) -> Option<String> {
+    // Lowercase character by character, remembering which original character each byte came from:
+    // a few characters (like the Turkish İ) become longer in lowercase, so positions would drift.
+    let mut lower = String::with_capacity(text.len());
+    let mut origin = Vec::with_capacity(text.len());
+    for (i, c) in text.chars().enumerate() {
+        for l in c.to_lowercase() {
+            lower.push(l);
+            origin.extend(std::iter::repeat_n(i, l.len_utf8()));
+        }
+    }
+    let pos = lower.find(q)?;
+    let at = origin[pos];
+    let start = at.saturating_sub(50);
+    let piece: String = text.chars().skip(start).take(140).collect();
+    let piece = piece.split_whitespace().collect::<Vec<_>>().join(" ");
+    let more = text.chars().count() > start + 140;
+    Some(format!("{}{piece}{}", if start > 0 { "…" } else { "" }, if more { "…" } else { "" }))
 }
 
 fn load_file(path: &std::path::Path) -> Result<Chat> {
@@ -112,6 +250,12 @@ pub fn rename(paths: &Paths, id: &str, title: &str) -> Result<()> {
     save(paths, &chat)
 }
 
+pub fn set_coding(paths: &Paths, id: &str, coding: bool) -> Result<()> {
+    let mut chat = load(paths, id)?;
+    chat.coding = coding;
+    save(paths, &chat)
+}
+
 /// Writes a readable `chat.md` next to `chat.json` and returns its path.
 pub fn export_markdown(paths: &Paths, id: &str) -> Result<PathBuf> {
     let chat = load(paths, id)?;
@@ -124,6 +268,12 @@ pub fn export_markdown(paths: &Paths, id: &str) -> Result<PathBuf> {
             md.push_str(&format!("> {verb}: {}\n", t.input));
         }
         if !m.tools.is_empty() {
+            md.push('\n');
+        }
+        for a in &m.attachments {
+            md.push_str(&format!("> Attached: {}\n", a.name));
+        }
+        if !m.attachments.is_empty() {
             md.push('\n');
         }
         md.push_str(&format!("{}\n\n---\n\n", m.content));
@@ -173,10 +323,25 @@ pub enum ChatEvent {
     /// A web action started (`running`) or finished.
     Tool { tool: ToolUse, running: bool },
     Done { chat_id: String },
+    /// Another model is being loaded for this message (model roles), e.g. one that can see images.
+    Switching { model: String, reason: String },
+    /// Creating an image: what is happening, and how far along (0 to 1) when known.
+    Progress { text: String, fraction: Option<f64> },
     Error { message: String },
 }
 
-fn system_prompt(web: bool) -> String {
+/// Extra instructions for coding chats (</> Code on): focused, complete code answers. The model has no
+/// access to the user's files here; that is the planned coding coworker (ROADMAP).
+const CODING_PROMPT: &str = concat!(
+    "This is a coding chat. Help with programming: writing, explaining, reviewing and fixing code. ",
+    "Put all code in fenced Markdown blocks with the language name. Give complete, runnable code rather than ",
+    "fragments with placeholders; when changing existing code, say which file and which part the change goes in, ",
+    "and show the whole changed function or section. Keep explanations short and practical, and mention how to ",
+    "run or test the code when useful. You cannot see the user's files or run code: if something needed is ",
+    "missing (an error message, the code around it, versions), ask for it instead of guessing."
+);
+
+fn system_prompt(web: bool, coding: bool) -> String {
     let base = format!(
         "You are Lychnos, a helpful assistant (named after the lamp Diogenes carried in daylight, \
          searching for an honest man). You run entirely on the user's own computer: their chats and files \
@@ -184,6 +349,9 @@ fn system_prompt(web: bool) -> String {
          Use Markdown for formatting when it helps.",
         jiff::Zoned::now().strftime("%A, %d %B %Y")
     );
+    let base = if coding { format!("{base}
+
+{CODING_PROMPT}") } else { base };
     if web {
         format!(
             "{base}\n\nWeb access is ON. You can call web_search to find current information and read_page to \
@@ -219,6 +387,9 @@ struct RoundOutput {
     reasoning: String,
     calls: Vec<Call>,
     stopped: bool,
+    /// From llama-server's `timings` in the last chunk: tokens written and the time it took.
+    predicted_n: u64,
+    predicted_ms: f64,
 }
 
 /// Sends one request to the engine and streams the answer. Tool calls arrive in pieces and
@@ -243,7 +414,14 @@ async fn stream_round(
         let body = resp.text().await.unwrap_or_default();
         bail!("the AI engine returned an error ({status}): {}", body.chars().take(300).collect::<String>());
     }
-    let mut out = RoundOutput { content: String::new(), reasoning: String::new(), calls: vec![], stopped: false };
+    let mut out = RoundOutput {
+        content: String::new(),
+        reasoning: String::new(),
+        calls: vec![],
+        stopped: false,
+        predicted_n: 0,
+        predicted_ms: 0.0,
+    };
     let mut stream = resp.bytes_stream();
     let mut buf = String::new();
     'outer: while let Some(chunk) = stream.next().await {
@@ -262,6 +440,10 @@ async fn stream_round(
             let Ok(v) = serde_json::from_str::<serde_json::Value>(data) else { continue };
             if let Some(err) = v.get("error") {
                 return Err(anyhow!("the AI engine reported an error: {err}"));
+            }
+            if let (Some(n), Some(ms)) = (v["timings"]["predicted_n"].as_u64(), v["timings"]["predicted_ms"].as_f64()) {
+                out.predicted_n = n;
+                out.predicted_ms = ms;
             }
             let delta = &v["choices"][0]["delta"];
             if let Some(t) = delta["reasoning_content"].as_str().filter(|t| !t.is_empty()) {
@@ -348,8 +530,8 @@ async fn run_tool(
     let _ = channel.send(ChatEvent::Tool { tool: tool.clone(), running: true });
 
     let result = if kind == "search" {
-        web::search(settings, &input).await.map(|results| {
-            tool.detail = format!("{} results", results.len());
+        web::search(settings, &input).await.map(|(results, provider)| {
+            tool.detail = format!("{} results via {}", results.len(), web::provider_label(provider));
             tool.sources = results.iter().map(|r| Source { title: r.title.clone(), url: r.url.clone() }).collect();
             for r in &results {
                 allowed.add(&r.url);
@@ -373,7 +555,13 @@ async fn run_tool(
         Err(e) => {
             tool.ok = false;
             tool.detail = format!("{e:#}");
-            format!("Error: {e:#}")
+            if kind == "search" {
+                // Say so plainly rather than answer as if a search had been done.
+                format!("Error: the web search did not work: {e:#}. Tell the user the search failed and why, then \
+                         answer from your own knowledge only if you can, saying that it may be outdated.")
+            } else {
+                format!("Error: {e:#}")
+            }
         }
     };
     let _ = channel.send(ChatEvent::Tool { tool: tool.clone(), running: false });
@@ -387,11 +575,12 @@ pub async fn send(
     paths: &Paths,
     http: &reqwest::Client,
     settings: &Settings,
-    api_url: &str,
-    api_key: &str,
+    server: &crate::server::Server,
     model_id: &str,
     chat_id: Option<String>,
     text: String,
+    attachment_ids: Vec<String>,
+    coding: bool,
     channel: &Channel<ChatEvent>,
     cancel: Arc<AtomicBool>,
 ) -> Result<String> {
@@ -399,20 +588,85 @@ pub async fn send(
         Some(id) => load(paths, &id)?,
         None => new_chat(),
     };
-    if chat.messages.is_empty() {
-        chat.title = title_from(&text);
+    chat.coding = coding;
+    let status = server.status();
+    let new_files = crate::attach::pending(paths, &attachment_ids)?;
+    if text.trim().is_empty() && new_files.is_empty() {
+        bail!("the message is empty");
     }
-    chat.messages.push(Message { role: "user".into(), content: text, reasoning: None, model: None, tools: vec![], created: now() });
+    if new_files.iter().any(|a| a.kind == "image") && !status.vision {
+        bail!(
+            "the current model can't see images. In Setup, choose a model that is best at \"Reading images\" (with its image \
+             support downloaded), then start it again"
+        );
+    }
+    // Attachments can be long: check the whole conversation still fits the model's context.
+    if !new_files.is_empty() && status.ctx_size > 0 {
+        let text_chars = chat
+            .messages
+            .iter()
+            .map(|m| m.content.chars().count() + crate::attach::document_chars(&m.attachments))
+            .sum::<usize>()
+            + text.chars().count()
+            + crate::attach::document_chars(&new_files);
+        // Images Lychnos created are never sent to the chat model.
+        let images = chat.messages.iter().filter(|m| m.role == "user").flat_map(|m| &m.attachments).chain(&new_files).filter(|a| a.kind == "image").count();
+        let need = crate::attach::estimate_tokens(text_chars, images) + 1500; // + instructions and room to answer
+        if need > status.ctx_size as usize {
+            bail!(
+                "this would be about {need} tokens, more than the model's context ({}). Attach less (or a shorter part \
+                 of the document), start a new chat, or choose a larger context size in Settings",
+                status.ctx_size
+            );
+        }
+    }
+    if chat.messages.is_empty() {
+        chat.title = if text.trim().is_empty() { title_from(&new_files[0].name) } else { title_from(&text) };
+    }
+    chat.updated = now();
+    save(paths, &chat)?; // the chat's folder must exist before its files move in
+    let attachments = match crate::attach::commit(paths, &chat.id, &attachment_ids) {
+        Ok(a) => a,
+        Err(e) => {
+            if chat.messages.is_empty() {
+                let _ = delete(paths, &chat.id); // don't leave an empty new chat behind
+            }
+            return Err(e);
+        }
+    };
+    chat.messages.push(Message {
+        role: "user".into(),
+        content: text,
+        reasoning: None,
+        model: None,
+        tools: vec![],
+        stats: None,
+        attachments,
+        created: now(),
+    });
     chat.updated = now();
     save(paths, &chat)?;
     let _ = channel.send(ChatEvent::Started { chat_id: chat.id.clone(), title: chat.title.clone() });
 
     let web_on = settings.web_search;
-    let mut convo = vec![json!({"role": "system", "content": system_prompt(web_on)})];
-    convo.extend(chat.messages.iter().map(|m| json!({"role": m.role, "content": m.content})));
+    let mut convo = vec![json!({"role": "system", "content": system_prompt(web_on, chat.coding)})];
+    for m in &chat.messages {
+        let content = if m.attachments.is_empty() {
+            json!(m.content)
+        } else if m.role == "user" {
+            crate::attach::model_content(paths, &chat.id, &m.content, &m.attachments, status.vision)?
+        } else {
+            // An image Lychnos created: the chat model is only told about it.
+            json!(format!("{}
+
+[Lychnos created an image for the request above with an image model; it is shown to the user.]", m.content))
+        };
+        convo.push(json!({"role": m.role, "content": content}));
+    }
 
     let (mut answer, mut reasoning, mut tools) = (String::new(), String::new(), Vec::<ToolUse>::new());
     let mut stopped = false;
+    let (mut tokens, mut ms) = (0u64, 0f64);
     let mut allowed = AllowedPages::default();
     for m in chat.messages.iter().filter(|m| m.role == "user") {
         allowed.add_from_text(&m.content);
@@ -423,9 +677,14 @@ pub async fn send(
         if web_on && round < MAX_TOOL_ROUNDS {
             body["tools"] = web::tool_definitions();
         }
-        let out = stream_round(http, api_url, api_key, body, channel, &cancel).await?;
+        // Checked before every request (each carries the conversation and the key): the engine must
+        // still be running and still be the program on its port.
+        let (api_url, api_key) = server.api_checked().await.map_err(|e| anyhow!(e))?;
+        let out = stream_round(http, &api_url, &api_key, body, channel, &cancel).await?;
         answer.push_str(&out.content);
         reasoning.push_str(&out.reasoning);
+        tokens += out.predicted_n;
+        ms += out.predicted_ms;
         if out.stopped {
             stopped = true;
             break;
@@ -464,24 +723,29 @@ pub async fn send(
         answer.push_str("\n\n*(stopped)*");
     }
 
-    chat.messages.push(Message {
+    let reply = Message {
         role: "assistant".into(),
         content: answer.trim_end().to_string(),
         reasoning: (!reasoning.is_empty()).then_some(reasoning),
         model: Some(model_id.into()),
         tools,
+        // A stopped answer has no final timings, so its numbers would be incomplete.
+        stats: if stopped { None } else { Stats::from_totals(tokens, ms) },
+        attachments: vec![],
         created: now(),
-    });
-    chat.updated = now();
+    };
     // The user deleted this chat while the answer was being written: don't bring it back.
     if !chat_dir(paths, &chat.id)?.join("chat.json").exists() {
         let _ = channel.send(ChatEvent::Done { chat_id: chat.id.clone() });
         return Ok(chat.id);
     }
-    // Keep a rename the user made while the answer was being written.
+    // Added to the chat as it is saved now, so anything changed while the answer was being written
+    // (its name, Code on or off) is kept.
     if let Ok(on_disk) = load(paths, &chat.id) {
-        chat.title = on_disk.title;
+        chat = on_disk;
     }
+    chat.messages.push(reply);
+    chat.updated = now();
     save(paths, &chat)?;
     let _ = channel.send(ChatEvent::Done { chat_id: chat.id.clone() });
     Ok(chat.id)
@@ -489,7 +753,27 @@ pub async fn send(
 
 #[cfg(test)]
 mod tests {
-    use super::AllowedPages;
+    use super::{snippet_around, AllowedPages, Stats};
+
+    #[test]
+    fn search_snippets() {
+        assert_eq!(snippet_around("Hello World", "world").as_deref(), Some("Hello World"));
+        assert_eq!(snippet_around("Hello", "xyz"), None);
+        let long = format!("{}needle{}", "a ".repeat(100), "b ".repeat(100));
+        let s = snippet_around(&long, "needle").unwrap();
+        assert!(s.starts_with('…') && s.ends_with('…') && s.contains("needle"), "{s}");
+        // Characters whose lowercase is longer must not move the snippet away from the match.
+        let turkish = format!("{} needle", "İ".repeat(300));
+        assert!(snippet_around(&turkish, "needle").unwrap().contains("needle"));
+    }
+
+    #[test]
+    fn answer_speed() {
+        assert_eq!(Stats::from_totals(0, 0.0), None);
+        assert_eq!(Stats::from_totals(5, 0.0), None);
+        let st = Stats::from_totals(87, 2000.0).unwrap();
+        assert_eq!((st.tokens, st.tokens_per_second), (87, 43.5));
+    }
 
     #[test]
     fn only_listed_pages_can_be_opened() {
@@ -514,5 +798,19 @@ mod time_tests {
         assert!(re.is_match(&t), "{t}");
         let id = super::new_chat().id;
         assert!(regex::Regex::new(r"^\d{8}-\d{6}-[0-9a-f]{4}$").unwrap().is_match(&id), "{id}");
+    }
+}
+
+#[cfg(test)]
+mod prompt_tests {
+    #[test]
+    fn coding_chats_get_the_coding_instructions() {
+        let coding = super::system_prompt(false, true);
+        let plain = super::system_prompt(false, false);
+        assert!(coding.contains("This is a coding chat"));
+        assert!(!plain.contains("This is a coding chat"));
+        assert!(!coding.contains("  "), "no runs of spaces in the instructions");
+        // The web part is still added after it.
+        assert!(super::system_prompt(true, true).contains("Web access is ON"));
     }
 }
