@@ -8,7 +8,7 @@ What is still to do, **most important first**. Finished work, and the decisions 
 | # | What | Status |
 |---|---|---|
 | 1 | **Coding coworker**: agent mode for a project folder (phase 5) | Next |
-| 2 | Release follow-ups: real in-app update test, clean-PC install test, code signing | Open |
+| 2 | Release follow-ups: clean-PC install test, code signing | Open |
 | 3 | Improvements to what exists: models, attachments, images, web search, engines | Open |
 | 4 | Security follow-ups (residual risks) | Open |
 | 5 | MCP tools: local files, other apps (phase 4b) | On hold (not considered for now) |
@@ -46,7 +46,7 @@ See also **Known limitations** at the end.
 - Builds on the web-search tool loop (`chats.rs`), model roles (the coding model) and coding chats.
 
 ## 2. Release and distribution
-- **Test a real update** (v0.1.0 → v0.1.1) installed from inside the app, and reading images in the release build.
+- Test reading images in the release build (the in-app update itself was verified with 0.1.1).
 - Test the installer on a clean PC (also one without WebView2, e.g. an older Windows 10).
 - **Code signing** for the installer (removes the SmartScreen warning). Needs a paid certificate (~€100–400/year)
   or a free option for open-source projects (e.g. SignPath Foundation); revisit when distributing widely.
