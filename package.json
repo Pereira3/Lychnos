@@ -1,7 +1,7 @@
 {
   "name": "lychnos",
   "private": true,
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Lychnos: a private AI assistant that runs entirely on your PC",
   "license": "MIT",
   "scripts": {
