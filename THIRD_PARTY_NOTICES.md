@@ -34,7 +34,14 @@ The license header of each bundled UI library is kept at the top of its file.
 | [llama.cpp](https://github.com/ggml-org/llama.cpp) (`llama-server` and its libraries) | Official GitHub releases | MIT |
 | [stable-diffusion.cpp](https://github.com/leejet/stable-diffusion.cpp) (`sd-cli` and its libraries) | Official GitHub releases | MIT |
 | AI models (Qwen3, Gemma 3, gpt-oss, Mistral Small, or any the user adds) | Hugging Face | Each model has its own license, shown in the Setup tab. Notably, Gemma models are under Google's *Gemma Terms of Use*. |
-| Image models (Z-Image Turbo, Stable Diffusion 1.5) | Hugging Face | Z-Image Turbo: Apache-2.0; Stable Diffusion 1.5: CreativeML OpenRAIL-M (with use restrictions). Shown in the Setup tab. |
+| Image models (Z-Image Turbo, FLUX.2 [klein] 4B, Stable Diffusion 1.5) | Hugging Face | Z-Image Turbo: Apache-2.0. FLUX.2 [klein] 4B by Black Forest Labs: Apache-2.0 (only the 4B model is used; the 9B model has a non-commercial license and is not offered), with its Qwen3-4B text encoder (Alibaba, Apache-2.0) and FLUX.2 VAE (Apache-2.0). Stable Diffusion 1.5: CreativeML OpenRAIL-M (with use restrictions). Shown in the Setup tab. |
+
+Model names are used only to identify the models. FLUX is a trademark of Black Forest Labs; Lychnos is not
+affiliated with, sponsored or endorsed by Black Forest Labs, Alibaba, Google, OpenAI, Mistral AI, Stability AI or any
+other model publisher.
+
+What you create or edit with these models is your responsibility: follow each model's license and the law, and
+don't use them to make unlawful content or to alter pictures of real people without their consent.
 
 Web search uses the search provider the user selects (DuckDuckGo by default) and is subject to that
 provider's terms.

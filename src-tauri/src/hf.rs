@@ -212,13 +212,14 @@ pub async fn lookup(
     });
     let added: Vec<CatalogModel> = models::custom(paths);
 
+    let experts = is_moe(repo);
     let mut out: Vec<HfFile> = ggufs
         .into_iter()
         .filter(|f| !SPLIT.is_match(&f.path) && !unsupported_format(&quant_of(&f.path)))
         .map(|f| {
             let size = f.bytes();
             let need = size as f64 / GB + OVERHEAD_GB;
-            let (fit, fit_note) = models::fit(need, hw, build);
+            let (fit, fit_note) = models::fit(need, hw, build, experts);
             HfFile {
                 quant: quant_of(&f.path),
                 added_as: added.iter().find(|m| m.repo == *repo && m.file.as_deref() == Some(&f.path)).map(|m| m.id.clone()),
@@ -244,13 +245,15 @@ pub async fn lookup(
     }
     out.sort_by_key(|f| f.size_bytes);
 
-    // Recommend a good balance of quality and size among the files that fit comfortably.
-    const PREFERRED: [&str; 6] = ["Q4_K_M", "Q4_K_S", "Q5_K_M", "IQ4_XS", "MXFP4", "Q4_0"];
-    let good = |f: &HfFile| f.fit == Fit::Good;
-    let pick = PREFERRED
+    // Quality first when the PC handles it: a higher-quality size when it is still an easy fit, the
+    // usual balance of quality and size when the PC is busier.
+    const WHEN_EASY: [&str; 4] = ["Q8_0", "Q6_K", "Q5_K_M", "Q4_K_M"];
+    const BALANCED: [&str; 6] = ["Q4_K_M", "Q4_K_S", "Q5_K_M", "IQ4_XS", "MXFP4", "Q4_0"];
+    let pick = WHEN_EASY
         .iter()
-        .find_map(|q| out.iter().position(|f| good(f) && f.quant == *q))
-        .or_else(|| out.iter().rposition(good));
+        .find_map(|q| out.iter().position(|f| f.fit == Fit::Low && f.quant == *q))
+        .or_else(|| BALANCED.iter().find_map(|q| out.iter().position(|f| f.fit.comfortable() && f.quant == *q)))
+        .or_else(|| out.iter().rposition(|f| f.fit.comfortable()));
     if let Some(i) = pick {
         out[i].recommended = true;
     }
@@ -260,6 +263,14 @@ pub async fn lookup(
         .filter(|p| out.iter().any(|f| &f.path == p))
         .or_else(|| link.quant.and_then(|q| out.iter().find(|f| f.quant == q).map(|f| f.path.clone())));
     Ok(Lookup { repo: repo.clone(), license, files: out, split_files_skipped, preselect, revision: pinned, mmproj })
+}
+
+/// Mixture-of-experts models (e.g. "30B-A3B", gpt-oss, Mixtral), going by the repository name: they
+/// stay fast when partly in normal memory.
+fn is_moe(repo: &str) -> bool {
+    static MOE: std::sync::LazyLock<regex::Regex> =
+        std::sync::LazyLock::new(|| regex::Regex::new(r"(?i)(-a\d+(\.\d+)?b|moe|gpt-oss|mixtral)").expect("valid regex"));
+    MOE.is_match(repo)
 }
 
 /// Describes one file from a lookup as a custom model.
@@ -290,6 +301,7 @@ pub fn to_model(
         revision: revision.map(str::to_string),
         sha256: f.sha256.clone(),
         custom: true,
+        moe: is_moe(repo),
         // Only with a pinned version, like the model file.
         mmproj: mmproj.filter(|_| revision.is_some()),
     }

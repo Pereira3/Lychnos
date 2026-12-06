@@ -35,6 +35,10 @@ pub struct Message {
     /// Files and images the user attached to this message.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attachments: Vec<crate::attach::Attachment>,
+    /// A request to the image model (create or edit a picture), not a question for the chat model:
+    /// an image given here is for editing, so it doesn't make the chat need a model that reads images.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub image_request: bool,
     pub created: String,
 }
 
@@ -100,18 +104,16 @@ pub fn images_in(paths: &Paths, chat_id: Option<&str>, attachment_ids: &[String]
     let new = crate::attach::pending(paths, attachment_ids)?.iter().any(|a| a.kind == "image");
     let old = match chat_id {
         // Images the user attached (not the ones Lychnos created, which the chat model doesn't need to see).
-        Some(id) => load(paths, id)?.messages.iter().filter(|m| m.role == "user").flat_map(|m| &m.attachments).any(|a| a.kind == "image"),
+        Some(id) => load(paths, id)?.messages.iter().filter(|m| m.role == "user" && !m.image_request).flat_map(|m| &m.attachments).any(|a| a.kind == "image"),
         None => false,
     };
     Ok((new, old))
 }
 
 /// Creating an image: saves the user's description as a message (in a new chat if needed).
-pub fn add_image_request(paths: &Paths, chat_id: Option<String>, prompt: &str) -> Result<Chat> {
-    let mut chat = match chat_id {
-        Some(id) => load(paths, &id)?,
-        None => new_chat(),
-    };
+/// `source`: for an edit, the picture to change (already stored in the chat's folder).
+pub fn add_image_request(paths: &Paths, chat: Chat, prompt: &str, source: Option<crate::attach::Attachment>) -> Result<Chat> {
+    let mut chat = chat;
     if chat.messages.is_empty() {
         chat.title = title_from(prompt);
     }
@@ -122,7 +124,8 @@ pub fn add_image_request(paths: &Paths, chat_id: Option<String>, prompt: &str) -
         model: None,
         tools: vec![],
         stats: None,
-        attachments: vec![],
+        attachments: source.into_iter().collect(),
+        image_request: true,
         created: now(),
     });
     chat.updated = now();
@@ -154,6 +157,7 @@ fn add_reply(paths: &Paths, chat: &mut Chat, content: String, model: Option<Stri
         tools: vec![],
         stats: None,
         attachments,
+        image_request: false,
         created: now(),
     });
     chat.updated = now();
@@ -315,7 +319,7 @@ pub struct Source {
 
 /// Streamed to the chat window while the model answers.
 #[derive(Serialize, Clone)]
-#[serde(tag = "kind", rename_all = "camelCase")]
+#[serde(tag = "kind", rename_all = "camelCase", rename_all_fields = "camelCase")]
 pub enum ChatEvent {
     Started { chat_id: String, title: String },
     Token { text: String },
@@ -609,8 +613,8 @@ pub async fn send(
             .sum::<usize>()
             + text.chars().count()
             + crate::attach::document_chars(&new_files);
-        // Images Lychnos created are never sent to the chat model.
-        let images = chat.messages.iter().filter(|m| m.role == "user").flat_map(|m| &m.attachments).chain(&new_files).filter(|a| a.kind == "image").count();
+        // Images Lychnos created, and pictures given for editing, are never sent to the chat model.
+        let images = chat.messages.iter().filter(|m| m.role == "user" && !m.image_request).flat_map(|m| &m.attachments).chain(&new_files).filter(|a| a.kind == "image").count();
         let need = crate::attach::estimate_tokens(text_chars, images) + 1500; // + instructions and room to answer
         if need > status.ctx_size as usize {
             bail!(
@@ -642,6 +646,7 @@ pub async fn send(
         tools: vec![],
         stats: None,
         attachments,
+        image_request: false,
         created: now(),
     });
     chat.updated = now();
@@ -651,15 +656,17 @@ pub async fn send(
     let web_on = settings.web_search;
     let mut convo = vec![json!({"role": "system", "content": system_prompt(web_on, chat.coding)})];
     for m in &chat.messages {
-        let content = if m.attachments.is_empty() {
+        let content = if m.role == "user" && m.image_request {
+            // Asked of the image model: the chat model only gets the words (never a picture given for editing).
+            let what = if m.attachments.is_empty() { "create an image" } else { "edit a picture they gave" };
+            json!(format!("{}\n\n[Request to Lychnos's image model to {what}.]", m.content))
+        } else if m.attachments.is_empty() {
             json!(m.content)
         } else if m.role == "user" {
             crate::attach::model_content(paths, &chat.id, &m.content, &m.attachments, status.vision)?
         } else {
             // An image Lychnos created: the chat model is only told about it.
-            json!(format!("{}
-
-[Lychnos created an image for the request above with an image model; it is shown to the user.]", m.content))
+            json!(format!("{}\n\n[Lychnos created an image for the request above with an image model; it is shown to the user.]", m.content))
         };
         convo.push(json!({"role": m.role, "content": content}));
     }
@@ -732,6 +739,7 @@ pub async fn send(
         // A stopped answer has no final timings, so its numbers would be incomplete.
         stats: if stopped { None } else { Stats::from_totals(tokens, ms) },
         attachments: vec![],
+        image_request: false,
         created: now(),
     };
     // The user deleted this chat while the answer was being written: don't bring it back.

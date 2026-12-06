@@ -45,6 +45,9 @@ pub struct AppState {
     hardware: Hardware,
     server: Server,
     http: reqwest::Client,
+    /// For talking to Lychnos's own engine on 127.0.0.1: never through a proxy set on the PC
+    /// (chats must not pass through one).
+    local_http: reqwest::Client,
     /// Running downloads/installs by task id, with their cancel flag.
     tasks: Mutex<HashMap<String, Arc<AtomicBool>>>,
     generation: Mutex<Option<Arc<AtomicBool>>>,
@@ -230,8 +233,9 @@ struct ImageModelView {
     model: images::ImageModel,
     installed: bool,
     download_gb: f64,
-    /// Memory needed with this PC's image engine (GB).
+    /// Memory needed with this PC's image engine (GB), creating and (models that can edit) editing.
     need_gb: f64,
+    edit_need_gb: Option<f64>,
     partial_bytes: u64,
     busy: bool,
     fit: models::Fit,
@@ -249,6 +253,10 @@ struct Overview {
     image_engines: Vec<EngineView>,
     image_models: Vec<ImageModelView>,
     recommended_image: Option<String>,
+    /// The best model for editing images (only some image models can).
+    recommended_editing: Option<String>,
+    /// The model edits are made with now (see `images::editing_model`); None = none can edit yet.
+    editing_model: Option<String>,
     models: Vec<ModelView>,
     recommended_model: Option<String>,
     /// Model roles: the best model for coding chats and for reading images on this PC.
@@ -283,9 +291,10 @@ fn overview(state: State<AppState>) -> Res<Overview> {
         .into_iter()
         .map(|m| {
             let need_gb = m.need_for(hw, image_build);
-            let (fit, fit_note) = models::fit(need_gb, hw, image_build);
+            let (fit, fit_note) = images::fit_for(&m, hw, image_build);
             ImageModelView {
                 need_gb,
+                edit_need_gb: m.edits.then(|| m.for_editing().need_for(hw, image_build)),
                 installed: images::is_installed(&paths, &m),
                 download_gb: m.download_gb(),
                 partial_bytes: images::partial_bytes(&paths, &m),
@@ -299,7 +308,7 @@ fn overview(state: State<AppState>) -> Res<Overview> {
     let models = models::all(&paths)
         .into_iter()
         .map(|m| {
-            let (fit, fit_note) = models::fit(m.need_gb, hw, build);
+            let (fit, fit_note) = models::fit(m.need_gb, hw, build, m.moe);
             ModelView {
                 installed: models::is_installed(&paths, &m.id),
                 vision: models::has_vision(&paths, &m),
@@ -322,6 +331,8 @@ fn overview(state: State<AppState>) -> Res<Overview> {
         image_engines: engine_views(engine::Kind::Image),
         image_models,
         recommended_image: images::recommend(hw, image_build),
+        recommended_editing: images::recommend_editing(hw, image_build),
+        editing_model: images::editing_model(&paths, settings.edit_model.as_deref(), settings.image_model.as_deref()).map(|m| m.id),
         models,
         settings,
         status: state.server.status(),
@@ -504,9 +515,14 @@ fn delete_image_model(state: State<AppState>, id: String) -> Res<()> {
         return Err("It is still downloading: cancel the download first.".into());
     }
     images::delete(&paths, &id).map_err(err)?;
-    if state.settings().image_model.as_deref() == Some(id.as_str()) {
-        state.update_settings(|s| s.image_model = None)?;
-    }
+    state.update_settings(|s| {
+        if s.image_model.as_deref() == Some(id.as_str()) {
+            s.image_model = None;
+        }
+        if s.edit_model.as_deref() == Some(id.as_str()) {
+            s.edit_model = None;
+        }
+    })?;
     Ok(())
 }
 
@@ -521,24 +537,34 @@ fn image_file_name(prompt: &str) -> String {
     format!("{}.png", if name.is_empty() || reserved { "image" } else { name })
 }
 
-/// Creates an image from a description with the image model (Setup → "Creating images"). The chat
-/// model is unloaded first to free memory; the next chat message loads it again.
+/// Creates an image from a description with the image model (Setup → "Creating images"), or changes
+/// an image (`source`: an image attached to this message; `edit_image`: an image already in this chat)
+/// with the model for editing images. Everything stays on this PC: the image engine is a local program
+/// that opens no network port and is only given files Lychnos chose (model files, the description, and
+/// for an edit a copy of a picture Lychnos stored); it is not sandboxed like the attachment reader.
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 async fn create_image(
     app: AppHandle,
     state: State<'_, AppState>,
     chat_id: Option<String>,
     prompt: String,
     shape: String,
+    source: Option<String>,
+    edit_image: Option<String>,
     on_event: Channel<chats::ChatEvent>,
 ) -> Res<String> {
     let paths = state.paths()?;
     let prompt = prompt.trim().to_string();
+    let editing = source.is_some() || edit_image.is_some();
     if prompt.is_empty() {
-        return Err("Describe the image to create.".into());
+        return Err(if editing { "Describe the change to make." } else { "Describe the image to create." }.into());
     }
     if prompt.chars().count() > 2000 {
         return Err("The description is too long (at most 2000 characters).".into());
+    }
+    if source.is_some() && edit_image.is_some() {
+        return Err("Edit one image at a time.".into());
     }
     let s = state.settings();
     let engine_id = s.image_engine.clone().filter(|id| engine::find(id).is_some_and(|b| b.kind == engine::Kind::Image));
@@ -546,18 +572,43 @@ async fn create_image(
         .as_deref()
         .and_then(|id| engine::installed(&paths, id))
         .ok_or("Install the image engine first: Setup → \"AI engines\".")?;
-    let model = s
-        .image_model
-        .as_deref()
-        .and_then(images::find)
-        .filter(|m| images::is_installed(&paths, m))
-        .ok_or("Download an image model first: Setup → \"Models\".")?;
+    let installed = |id: Option<&str>| id.and_then(images::find).filter(|m| images::is_installed(&paths, m));
+    let model = if editing {
+        images::editing_model(&paths, s.edit_model.as_deref(), s.image_model.as_deref()).ok_or_else(|| {
+            match installed(s.image_model.as_deref()) {
+                Some(m) => format!(
+                    "{} can only create images, not edit them. Download an image model that can edit in Setup → \"Models\" \
+                     (filter \"Editing images\").",
+                    m.name
+                ),
+                None => "Download an image model that can edit first: Setup → \"Models\" (filter \"Editing images\").".into(),
+            }
+        })?
+        .for_editing()
+    } else {
+        installed(s.image_model.as_deref()).ok_or("Download an image model first: Setup → \"Models\".")?
+    };
     if !paths::inside_user_profile(&paths.root) {
         paths::require_tree_owned_by_me(&engine.bin_dir)
             .map_err(|e| format!("Lychnos won't run the image engine: {e:#}. Remove it in Setup and install it again."))?;
         paths::require_tree_owned_by_me(&paths.models().join("images").join(&model.id))
             .map_err(|e| format!("Lychnos won't load this image model: {e:#}. Delete it in Setup and download it again."))?;
     }
+    // The picture to change must be an image: one attached now, or one already in this chat.
+    if let Some(id) = &source {
+        let list = attach::pending(&paths, std::slice::from_ref(id)).map_err(err)?;
+        if !list.iter().all(|a| a.kind == "image") {
+            return Err("Only images can be edited: attach a picture.".into());
+        }
+    }
+    let old_image = match &edit_image {
+        Some(id) => {
+            let chat = chats::load(&paths, chat_id.as_deref().ok_or("Image not found.")?).map_err(err)?;
+            let a = chat.messages.iter().flat_map(|m| &m.attachments).find(|a| &a.id == id && a.kind == "image");
+            Some(a.cloned().ok_or("Image not found.")?)
+        }
+        None => None,
+    };
     let build = engine_id.as_deref().and_then(engine::find);
 
     let cancel = state.begin_task(GENERATING).map_err(|_| BUSY.to_string())?;
@@ -566,22 +617,73 @@ async fn create_image(
         let _ = on_event.send(chats::ChatEvent::Progress { text, fraction });
     };
     let result = async {
-        // Usually the chat model and the image model don't both fit in memory.
-        if state.server.status().phase != Phase::Stopped {
-            progress("Unloading the chat model to free memory…".into(), None);
-            state.server.stop(&app, &paths).await;
-            tokio::time::sleep(std::time::Duration::from_millis(800)).await; // let Windows take the memory back
+        // The chat model stays loaded when both fit (no wait to load it again for the next message);
+        // otherwise it is unloaded to free memory.
+        let status = state.server.status();
+        let mut plan = None;
+        if status.phase != Phase::Stopped {
+            let chat_gb = loaded_model_need_gb(&paths, &status).await;
+            if status.phase == Phase::Ready && chat_gb.is_some_and(|gb| images::fits_beside(&model, &state.hardware, build, gb)) {
+                // Only if the image can still be made at full size (never smaller just to keep the chat model).
+                plan = images::plan(&model, &state.hardware, build, hardware::available_ram_gb(), &shape)
+                    .ok()
+                    .filter(|p| p.side == model.side[0]);
+            }
+            if plan.is_none() {
+                progress("Unloading the chat model to free memory…".into(), None);
+                state.server.stop(&app, &paths).await;
+                tokio::time::sleep(std::time::Duration::from_millis(800)).await; // let Windows take the memory back
+            }
         }
         // Memory safeguard, like for chat models: only start if it fits the memory free right now.
-        let plan = images::plan(&model, &state.hardware, build, hardware::available_ram_gb(), &shape).map_err(err)?;
-        let mut chat = chats::add_image_request(&paths, chat_id, &prompt).map_err(err)?;
+        let mut plan = match plan {
+            Some(p) => p,
+            None => images::plan(&model, &state.hardware, build, hardware::available_ram_gb(), &shape).map_err(err)?,
+        };
+        let chat = match &chat_id {
+            Some(id) => chats::load(&paths, id).map_err(err)?,
+            None => chats::new_chat(),
+        };
+        let (chat_key, new_chat) = (chat.id.clone(), chat_id.is_none());
+        // The picture to change is stored in the chat (an attached one moves there now).
+        let picture = match (&source, old_image) {
+            (Some(id), _) => attach::commit(&paths, &chat.id, std::slice::from_ref(id)).map_err(err)?.pop(),
+            (None, old) => old,
+        };
+        let mut chat = match chats::add_image_request(&paths, chat, &prompt, picture.clone()) {
+            Ok(c) => c,
+            Err(e) => {
+                // Not saved: give an attached picture back (ready to send again), and leave no empty new chat.
+                if let Some(id) = &source {
+                    let _ = attach::uncommit(&paths, &chat_key, id);
+                    if new_chat {
+                        let _ = chats::delete(&paths, &chat_key);
+                    }
+                }
+                return Err(err(e));
+            }
+        };
         let _ = on_event.send(chats::ChatEvent::Started { chat_id: chat.id.clone(), title: chat.title.clone() });
         let work = paths.folder("images").join(format!("work-{}", attach::new_id().map_err(err)?));
         let started = std::time::Instant::now();
         let made = async {
-            let png = images::generate(&paths, &engine, &model, &prompt, &plan, &work, |p| match p {
+            std::fs::create_dir_all(&work)?;
+            let reference = match &picture {
+                Some(a) => {
+                    let copy = work.join("source.png");
+                    attach::copy_image_for_engine(&paths, &chat.id, a, &copy)?;
+                    // The new image keeps the shape of the picture being changed.
+                    plan.size = images::size_like(plan.side, images::png_size(&copy)?);
+                    Some(copy)
+                }
+                None => None,
+            };
+            let png = images::generate(&paths, &engine, &model, &prompt, &plan, &work, reference.as_deref(), |p| match p {
                 images::Progress::Loading => progress(format!("Loading {}…", model.name), None),
-                images::Progress::Step(n, total) => progress(format!("Creating the image… step {n} of {total}"), Some(n as f64 / total.max(1) as f64)),
+                images::Progress::Step(n, total) => progress(
+                    format!("{} the image… step {n} of {total}", if editing { "Editing" } else { "Creating" }),
+                    Some(n as f64 / total.max(1) as f64),
+                ),
                 images::Progress::Finishing => progress("Finishing the image…".into(), Some(1.0)),
             }, cancel.clone())
             .await?;
@@ -592,7 +694,8 @@ async fn create_image(
             let mut stored = attach::commit(&paths, &chat.id, std::slice::from_ref(&added.attachment.id))?;
             let image = stored.pop().ok_or_else(|| anyhow::anyhow!("the image was not stored"))?;
             let mut text = format!(
-                "Created with {} · {}×{} · {} s",
+                "{} with {} · {}×{} · {} s",
+                if editing { "Edited" } else { "Created" },
                 model.name, plan.size.0, plan.size.1, started.elapsed().as_secs()
             );
             if let Some(n) = &plan.note {
@@ -603,7 +706,8 @@ async fn create_image(
         .await;
         let _ = std::fs::remove_dir_all(&work);
         if let Err(e) = made {
-            let message = if e.is::<download::Cancelled>() { "Stopped.".to_string() } else { format!("Couldn't create the image: {e:#}") };
+            let what = if editing { "edit" } else { "create" };
+            let message = if e.is::<download::Cancelled>() { "Stopped.".to_string() } else { format!("Couldn't {what} the image: {e:#}") };
             // Answer the request anyway, so the chat keeps taking turns (some chat models refuse two user
             // messages in a row).
             let _ = chats::add_image_failure(&paths, &mut chat, &message);
@@ -619,6 +723,21 @@ async fn create_image(
         let _ = on_event.send(chats::ChatEvent::Error { message: e.clone() });
     }
     result
+}
+
+/// Memory the loaded chat model takes (GB, estimated like when it was started).
+async fn loaded_model_need_gb(paths: &paths::Paths, status: &server::Status) -> Option<f64> {
+    let id = status.model.clone()?;
+    let model_path = models::file_path(paths, &id);
+    let mmproj = status
+        .vision
+        .then(|| models::find(paths, &id))
+        .flatten()
+        .and_then(|m| std::fs::metadata(models::mmproj_path(paths, &m.id)).ok())
+        .map_or(0, |m| m.len());
+    let mut info = tokio::task::spawn_blocking(move || gguf::read(&model_path)).await.ok()?.ok()?;
+    info.file_bytes = info.file_bytes.saturating_add(mmproj);
+    Some(context::need_gb(&info, status.ctx_size))
 }
 
 /// A created image, full size (as a data: URL), to show in the chat.
@@ -734,7 +853,7 @@ async fn delete_model(app: AppHandle, state: State<'_, AppState>, id: String) ->
 #[tauri::command]
 fn set_role_model(state: State<AppState>, role: String, id: Option<String>) -> Res<()> {
     let paths = state.paths()?;
-    if let Some(id) = id.as_ref().filter(|_| role != "image") {
+    if let Some(id) = id.as_ref().filter(|_| role != "image" && role != "editing") {
         known_model(&paths, id)?;
         if !models::is_installed(&paths, id) {
             return Err("That model is not downloaded yet.".into());
@@ -750,6 +869,19 @@ fn set_role_model(state: State<AppState>, role: String, id: Option<String>) -> R
             return Err("That image model is not downloaded yet.".into());
         }
         return state.update_settings(|s| s.image_model = Some(id));
+    }
+    if role == "editing" {
+        // None = the image model, if it can edit.
+        if let Some(id) = &id {
+            let m = known_image_model(id)?;
+            if !m.edits {
+                return Err(format!("{} can only create images, not edit them.", m.name));
+            }
+            if !images::is_installed(&paths, &m) {
+                return Err("That image model is not downloaded yet.".into());
+            }
+        }
+        return state.update_settings(|s| s.edit_model = id);
     }
     match role.as_str() {
         "coding" => state.update_settings(|s| s.coding_model = id),
@@ -841,7 +973,7 @@ async fn start_model(app: &AppHandle, state: &AppState, model_id: String) -> Res
     };
 
     let args = StartArgs { engine, model_path, mmproj, model_id, model_name, ctx_size, note };
-    let run = state.server.start(app, &state.http, &paths, args).await.map_err(err)?;
+    let run = state.server.start(app, &state.local_http, &paths, args).await.map_err(err)?;
     // Watchdog: notice if the engine stops on its own later.
     let app = app.clone();
     let log = server::log_file(&paths);
@@ -980,10 +1112,13 @@ async fn send_message(
     text: String,
     attachments: Vec<String>,
     coding: bool,
+    // The user chose to keep the loaded model for this message (see `switch_offer`).
+    keep_loaded: Option<bool>,
     on_event: Channel<chats::ChatEvent>,
 ) -> Res<String> {
     let paths = state.paths()?;
     let settings = state.settings();
+    let keep_loaded = keep_loaded.unwrap_or(false);
     let cancel = state.begin_task(GENERATING).map_err(|_| BUSY.to_string())?;
     *state.generation.lock().unwrap() = Some(cancel.clone());
     let result = async {
@@ -991,8 +1126,9 @@ async fn send_message(
         let images = chats::images_in(&paths, chat_id.as_deref(), &attachments).map_err(err)?;
         let wanted = model_for(&paths, &settings, coding, images)?;
         let status = state.server.status();
+        let keep = keep_loaded && can_answer(&status, &settings, images.0);
         // Also (re)load when the last load failed or the engine was changed meanwhile.
-        if status.phase != Phase::Ready || status.model.as_deref() != Some(wanted.model.as_str()) || status.engine != settings.engine {
+        if !keep && (status.phase != Phase::Ready || status.model.as_deref() != Some(wanted.model.as_str()) || status.engine != settings.engine) {
             let name = models::find(&paths, &wanted.model).map_or(wanted.model.clone(), |m| m.name);
             let _ = on_event.send(chats::ChatEvent::Switching { model: name, reason: wanted.reason.into() });
             start_model(&app, &state, wanted.model.clone()).await?;
@@ -1006,7 +1142,7 @@ async fn send_message(
         }
         state.server.api_checked().await?;
         let model = state.server.status().model.unwrap_or_default();
-        chats::send(&paths, &state.http, &settings, &state.server, &model, chat_id, text, attachments, coding, &on_event, cancel)
+        chats::send(&paths, &state.local_http, &settings, &state.server, &model, chat_id, text, attachments, coding, &on_event, cancel)
             .await
             .map_err(err)
     }
@@ -1017,6 +1153,43 @@ async fn send_message(
         let _ = on_event.send(chats::ChatEvent::Error { message: e.clone() });
     }
     result
+}
+
+/// The loaded model can answer this message itself (even if its role prefers another model): it is
+/// ready, on the chosen engine, and sees images if the message brings new ones.
+fn can_answer(status: &server::Status, settings: &Settings, new_images: bool) -> bool {
+    status.phase == Phase::Ready && status.model.is_some() && status.engine == settings.engine && (!new_images || status.vision)
+}
+
+/// Model roles, asked before sending: another model is set for this kind of message, but the loaded
+/// one could answer too. The user chooses whether to switch (loading takes a moment) or keep it.
+/// None when no choice is needed (the right model is loaded, or a switch is necessary).
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SwitchOffer {
+    loaded: String,
+    wanted: String,
+    reason: &'static str,
+}
+
+#[tauri::command]
+async fn switch_offer(state: State<'_, AppState>, chat_id: Option<String>, attachments: Vec<String>, coding: bool) -> Res<Option<SwitchOffer>> {
+    let paths = state.paths()?;
+    let settings = state.settings();
+    // Reading the chat is file work: off the window's thread.
+    let p = paths.clone();
+    let images = tokio::task::spawn_blocking(move || chats::images_in(&p, chat_id.as_deref(), &attachments))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(err)?;
+    let Ok(wanted) = model_for(&paths, &settings, coding, images) else { return Ok(None) };
+    let status = state.server.status();
+    let Some(loaded) = status.model.clone().filter(|m| *m != wanted.model) else { return Ok(None) };
+    if !can_answer(&status, &settings, images.0) {
+        return Ok(None);
+    }
+    let name = |id: &str| models::find(&paths, id).map_or(id.to_string(), |m| m.name);
+    Ok(Some(SwitchOffer { loaded: name(&loaded), wanted: name(&wanted.model), reason: wanted.reason }))
 }
 
 struct Wanted {
@@ -1198,6 +1371,7 @@ async fn clear_folder(app: AppHandle, state: State<'_, AppState>, key: String) -
             s.coding_model = None;
             s.vision_model = None;
             s.image_model = None;
+            s.edit_model = None;
         })?,
         "engines" => state.update_settings(|s| {
             s.engine = None;
@@ -1376,6 +1550,11 @@ pub fn run() {
         .connect_timeout(std::time::Duration::from_secs(15))
         .build()
         .expect("HTTP client");
+    let local_http = reqwest::Client::builder()
+        .no_proxy()
+        .connect_timeout(std::time::Duration::from_secs(15))
+        .build()
+        .expect("HTTP client");
 
     let state = AppState {
         paths: RwLock::new(None),
@@ -1383,6 +1562,7 @@ pub fn run() {
         hardware: hardware::detect(),
         server: Server::new(),
         http,
+        local_http,
         tasks: Mutex::new(HashMap::new()),
         generation: Mutex::new(None),
         picked_folder: Mutex::new(None),
@@ -1472,6 +1652,7 @@ pub fn run() {
             rename_chat,
             export_chat,
             send_message,
+            switch_offer,
             pick_attachments,
             attach_pasted,
             discard_attachment,
@@ -1526,7 +1707,7 @@ mod role_tests {
 
     #[test]
     fn each_task_gets_its_model() {
-        let (p, tmp) = setup(&["qwen3-8b.gguf", "qwen2.5-coder-7b.gguf", "qwen3-vl-8b.gguf", "qwen3-vl-8b.mmproj.gguf", "gemma3-12b.gguf"]);
+        let (p, tmp) = setup(&["qwen3-8b.gguf", "qwen2-5-coder-7b.gguf", "qwen3-vl-8b.gguf", "qwen3-vl-8b.mmproj.gguf", "gemma3-12b.gguf"]);
         let mut s = Settings { model: Some("qwen3-8b".into()), ..Settings::default() };
         // Nothing set for coding or images: the chat model, and no model for new images.
         assert_eq!(pick(&p, &s, false, (false, false)).unwrap(), "qwen3-8b");
@@ -1534,9 +1715,9 @@ mod role_tests {
         assert!(pick(&p, &s, false, (true, false)).is_err(), "new images need a model that sees them");
         assert_eq!(pick(&p, &s, false, (false, true)).unwrap(), "qwen3-8b", "older images are described in words");
 
-        s.coding_model = Some("qwen2.5-coder-7b".into());
+        s.coding_model = Some("qwen2-5-coder-7b".into());
         s.vision_model = Some("qwen3-vl-8b".into());
-        assert_eq!(pick(&p, &s, true, (false, false)).unwrap(), "qwen2.5-coder-7b");
+        assert_eq!(pick(&p, &s, true, (false, false)).unwrap(), "qwen2-5-coder-7b");
         assert_eq!(pick(&p, &s, false, (false, false)).unwrap(), "qwen3-8b");
         assert_eq!(pick(&p, &s, true, (true, false)).unwrap(), "qwen3-vl-8b", "images win over coding");
         assert_eq!(pick(&p, &s, false, (false, true)).unwrap(), "qwen3-vl-8b");
@@ -1559,7 +1740,7 @@ mod role_tests {
         use hardware::{Gpu, Hardware};
         let cpu_only = Hardware { cpu_name: "x".into(), cpu_cores: 8, ram_gb: 16.0, avx2: true, gpus: vec![] };
         let cpu = engine::BUILDS.iter().find(|b| !b.uses_gpu && b.kind == engine::Kind::Chat);
-        assert_eq!(models::recommend(models::Role::Coding, &cpu_only, cpu).as_deref(), Some("qwen2.5-coder-7b"));
+        assert_eq!(models::recommend(models::Role::Coding, &cpu_only, cpu).as_deref(), Some("qwen2-5-coder-7b"));
         assert_eq!(models::recommend(models::Role::Vision, &cpu_only, cpu).as_deref(), Some("qwen3-vl-8b"));
         let big = Hardware {
             gpus: vec![Gpu { name: "g".into(), vendor: hardware::Vendor::Nvidia, vram_gb: 24.0, integrated: false }],

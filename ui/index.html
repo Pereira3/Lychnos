@@ -53,9 +53,38 @@
         </aside>
         <div class="chat-main">
           <div id="messages"></div>
+          <button id="to-bottom" class="to-bottom hidden" type="button" title="Go to the latest message" aria-label="Go to the latest message">↓</button>
           <div id="lock" class="lock hidden"></div>
+          <div id="switch-ask" class="switch-ask hidden" role="dialog" aria-label="Switch model?">
+            <span class="text"></span>
+            <button id="switch-yes" type="button" class="btn small primary"></button>
+            <button id="switch-no" type="button" class="btn small"></button>
+            <button id="switch-close" type="button" class="icon-btn" aria-label="Cancel" title="Cancel (the message is not sent)">✕</button>
+          </div>
           <div id="pending" class="pending hidden"></div>
           <p id="pending-note" class="pending-note hidden">Attached files are only read, never run, and are opened in an isolated helper with no network or access to your files. Their content isn't checked by Lychnos: text inside a file can try to mislead the AI, so be careful with files from unknown sources.</p>
+          <div id="composer-help" class="composer-help hidden" role="dialog" aria-label="How to use the message bar">
+            <div class="help-head"><b>How to use the message bar</b><button type="button" class="icon-btn" data-close-help aria-label="Close">✕</button></div>
+            <dl>
+              <dt>📎 Attach</dt>
+              <dd>Add text or code files, PDF, Word or images (you can also drop files on the window or paste a screenshot).
+                <b>Reading images</b> needs a model that can see images: many text models can't. Choose one in
+                Setup → Models for each task → <i>Reading images</i>. Reading an image is different from creating one.</dd>
+              <dt>&lt;/&gt; Code</dt>
+              <dd>For programming: writing, explaining or fixing code. The chat is answered by your coding model with
+                instructions for complete, runnable code. It can't see your project's files: paste or attach the code.</dd>
+              <dt>🎨 Image</dt>
+              <dd>Your message becomes the description of a <b>picture to create</b> (choose Square, Wide or Tall).
+                To <b>edit</b> a picture, attach it (or use ✏️ Edit on a picture in the chat) and describe the change,
+                e.g. “make it night”. Editing needs an image model that can edit: some can only create
+                (Setup → Models for each task → <i>Editing images</i>). Pictures you edit stay on this PC.</dd>
+              <dt>🌐 Web</dt>
+              <dd>Lets the AI search the internet and read pages. Only the search words and the pages it opens leave this
+                PC, never your chats or files. Off by default.</dd>
+            </dl>
+            <p class="muted small">A button that is on is coloured. Enter sends, Shift+Enter adds a line, the red Stop
+              button interrupts. Everything else stays and runs on this PC.</p>
+          </div>
           <form id="composer">
             <div class="composer-box">
               <textarea id="input" rows="1" placeholder="Ask Lychnos…  (Enter to send, Shift+Enter for a new line)"></textarea>
@@ -64,9 +93,10 @@
                   <button id="attach" type="button" class="chip" title="Attach files or images (or drop them on the window, or paste an image).&#10;&#10;Attached files are only read, never run, and are opened in an isolated helper with no network or access to your files. Their content isn't checked by Lychnos: text inside a file can try to mislead the AI, so be careful with files from unknown sources.">📎 Attach</button>
                   <span class="chip-sep"></span>
                   <button id="code-toggle" type="button" class="chip" aria-pressed="false" title="Coding chat: answered by the model chosen for coding in Setup. Click to turn on for this chat.">&lt;/&gt; Code</button>
-                  <button id="image-toggle" type="button" class="chip" aria-pressed="false" title="Create an image: your message is the description of the picture. Click to turn on.">🎨 Image</button>
+                  <button id="image-toggle" type="button" class="chip" aria-pressed="false" title="Create or edit an image: your message is the description of the picture (or of the change). Click to turn on.">🎨 Image</button>
                   <select id="image-shape" class="chip image-shape hidden" title="Shape of the image"><option value="square">Square</option><option value="wide">Wide</option><option value="tall">Tall</option></select>
                   <button id="web-toggle" type="button" class="chip" aria-pressed="false" title="Web search is off: the AI only uses what it already knows. Click to let it search the internet.">🌐 Web</button>
+                  <button id="help-toggle" type="button" class="chip help-chip" aria-expanded="false" aria-controls="composer-help" title="How to use these buttons">?</button>
                 </div>
                 <button id="send" class="btn primary send-btn" type="submit">Send</button>
               </div>
@@ -98,7 +128,7 @@
                 <div id="engines"></div>
               </section>
               <section class="engine-group image">
-                <header><span class="eg-icon">🎨</span><div><b>Image engine</b><div class="muted small">Creating images · optional</div></div></header>
+                <header><span class="eg-icon">🎨</span><div><b>Image engine</b><div class="muted small">Creating and editing images · optional</div></div></header>
                 <div id="image-engine-rec"></div>
                 <div id="image-engines"></div>
               </section>

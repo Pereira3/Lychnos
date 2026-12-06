@@ -47,6 +47,25 @@ impl Status {
     }
 }
 
+/// The engines (llama.cpp, stable-diffusion.cpp) read many settings from LLAMA_* / GGML_* / SD_*
+/// environment variables (some enable tools, downloads, remote connections or extra keys). Settings
+/// made on this PC for other uses must not silently reconfigure Lychnos's private engines, so none are
+/// passed on. Neither are Hugging Face tokens or proxy settings: the engines never go online for
+/// Lychnos, so they have no use for them.
+pub fn keep_engine_private(cmd: &mut tokio::process::Command) {
+    for (k, _) in std::env::vars_os() {
+        if is_engine_setting(&k.to_string_lossy()) {
+            cmd.env_remove(&k);
+        }
+    }
+}
+
+pub fn is_engine_setting(name: &str) -> bool {
+    let n = name.to_ascii_uppercase();
+    ["LLAMA_", "GGML_", "SD_", "HF_", "HUGGING_FACE_", "HUGGINGFACE_"].iter().any(|p| n.starts_with(p))
+        || matches!(n.as_str(), "HTTP_PROXY" | "HTTPS_PROXY" | "ALL_PROXY" | "NO_PROXY")
+}
+
 pub struct Server {
     child: tokio::sync::Mutex<Option<Child>>,
     port: Mutex<u16>,
@@ -210,15 +229,7 @@ impl Server {
         let log = fs::File::create(&log_path).context("cannot create the engine log")?;
         let key = new_key()?;
         let mut cmd = Command::new(a.engine.server_exe());
-        // llama.cpp reads many settings from LLAMA_* / GGML_* environment variables (some enable tools,
-        // remote connections or extra keys). Settings made on this PC for other llama.cpp uses must not
-        // silently reconfigure Lychnos's private engine, so none are passed on.
-        for (k, _) in std::env::vars_os() {
-            let k_upper = k.to_string_lossy().to_ascii_uppercase();
-            if k_upper.starts_with("LLAMA_") || k_upper.starts_with("GGML_") {
-                cmd.env_remove(&k);
-            }
-        }
+        keep_engine_private(&mut cmd);
         // Passed through the environment rather than the command line, which other programs can read.
         cmd.env("LLAMA_API_KEY", &key);
         cmd.arg("--model").arg(&a.model_path)
@@ -533,5 +544,21 @@ mod port_tests {
         assert!(!super::port_is_ours(port, std::process::id() + 1));
         drop(l);
         assert!(!super::port_is_ours(port, std::process::id()), "no listener means not ours");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_engine_setting;
+
+    #[test]
+    fn engine_settings_and_credentials_are_not_passed_on() {
+        for name in ["LLAMA_ARG_HF_REPO", "llama_api_key", "GGML_VK_VISIBLE_DEVICES", "SD_VK_DEVICE", "HF_TOKEN", "HF_ENDPOINT", "HUGGING_FACE_HUB_TOKEN", "https_proxy", "HTTP_PROXY", "NO_PROXY"] {
+            assert!(is_engine_setting(name), "{name} must not reach the engines");
+        }
+        // What Windows programs need stays.
+        for name in ["PATH", "SystemRoot", "TEMP", "USERPROFILE", "LOCALAPPDATA", "CUDA_PATH", "VK_ICD_FILENAMES"] {
+            assert!(!is_engine_setting(name), "{name} must be kept");
+        }
     }
 }

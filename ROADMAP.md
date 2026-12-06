@@ -63,8 +63,10 @@ See also **Known limitations** at the end.
   approaches the context limit.
 - Load mode: llama.cpp's `--load-mode dio` loaded fastest in the 2026-12-06 measurements; make it the default once
   Lychnos detects the engine version (older builds don't have the flag).
-- Model roles: only one model is loaded at a time, so alternating between an image chat and a text chat reloads
-  each time. Option: keep two loaded when memory clearly allows.
+- Model roles: only one text model is loaded at a time (Lychnos asks before an optional switch, and the chat model
+  stays loaded during image creation when both fit). Option: keep two text models loaded when memory clearly allows.
+- Demand ratings use the graphics card's *total* memory; measure the image models' memory on a discrete GPU too
+  (they were measured on a built-in GPU) to refine their ratings.
 
 ### Attachments
 - Spreadsheets (.xlsx), presentations (.pptx), OpenDocument.
@@ -74,7 +76,8 @@ See also **Known limitations** at the end.
 ### Creating images
 - Keep the image model loaded between images (`sd-server`, with the same port/key protections as the chat engine)
   if reloading for each image proves too slow.
-- Image editing (e.g. Qwen-Image-Edit, Flux Kontext).
+- Editing: a higher-quality editing model for large graphics cards (e.g. Qwen-Image-Edit, ~20 GB); painting a mask
+  to change only part of a picture (`--mask`); several reference pictures at once (FLUX.2 supports it).
 
 ### Engines
 - Experimental builds (ROCm, SYCL, OpenVINO) are offered but never recommended. Benchmark them against Vulkan on
@@ -96,6 +99,12 @@ See also **Known limitations** at the end.
   "latest" at an older signed release: delete releases with known vulnerabilities); Windows/WebView2 crash dumps
   follow Windows' diagnostic settings; web pages can detect that an engine is running on localhost (but can't use
   it).
+- **Block the engines from the network at the Windows level.** Today the image engine makes no connections
+  because Lychnos never passes the options for its optional downloader / remote offloading, and tokens and proxy
+  settings are not passed on (tested); the chat engine only listens on 127.0.0.1. A Windows-enforced block (for
+  example running the image engine in an AppContainer without network capability, as the attachment reader
+  already is) would make this hold even if a future engine version changed its behaviour. Needs care: the GPU
+  drivers must still work inside the container. Also re-check the engine's options whenever its version is updated.
 - Build unsigned and sign in a separate CI step (so dependency build scripts never see the signing key).
 - Optionally re-verify the engine files at start (today: the data folder is kept where only the user can write).
 - The image engine's memory cap only counts its own private memory (not mapped files or shared GPU memory); the

@@ -10,6 +10,82 @@ because it records the design and security decisions behind each feature. Newest
 | 0.1.1 (released 2026-12-06; in-app update from 0.1.0 verified on another PC) | Attachments (files and images) read in an isolated sandbox; model roles (a model per task); creating images (stable-diffusion.cpp) with memory safeguards; coding chats with their own model and instructions; search across chats; tokens/second; model Verify; more security hardening; redesigned chat bar and Setup |
 | 0.1.0 | Engine install + recommendation, model download, memory/context safeguards, streaming chat, web search with prompt-injection defences, custom models from Hugging Face, signed in-app updates |
 
+## After 0.1.1: editing images, demand ratings, fewer model switches (2026-12-06)
+- **Editing images** with the same image engine (stable-diffusion.cpp `--ref-image`), no new engine. New catalog model
+  **FLUX.2 [klein] 4B** (Apache-2.0, ungated; Q8_0 diffusion model + Qwen3-4B text encoder + FLUX.2 VAE, all pinned
+  by revision and SHA-256): one model that creates and edits, 4 steps. FLUX.2 klein 9B was not used (non-commercial
+  license, gated); Z-Image has no edit model the engine supports. With 🎨 Image on, attaching one picture (or ✏️ Edit
+  on a picture in the chat) makes the message an edit; the new picture keeps the original's shape. New role
+  **Editing images** (`edit_model`; unset = automatic: the image model if it can edit, else the best downloaded
+  model that can, `images::editing_model`). Models that can't edit say so.
+  Measured 2026-12-06 with sd-cli master-1202-825c96f on a built-in GPU (64 GB PC): creating 1024×1024 ~11.5–12 GB,
+  ~50–60 s; editing 1024×1024 ~16.3 GB, 96 s (297 s when the PC was short of memory); at 512 px 4.7 GB (create) and
+  7.5 GB (edit). Editing has its own memory figures (`edit_need_gb`), used by the memory check and the ratings. A
+  1280×960 picture edited at 1024×768 needed less (11.3 GB), so the engine appears to scale the picture to the
+  output size; the square edit is the worst case.
+- **Privacy of edited pictures:** only images already stored in the chat (re-saved by the sandboxed helper) are used;
+  the engine gets a size-capped copy, read without following links, in its per-run work folder (deleted after, and at
+  every start); its size is read from the PNG header (no decoding in the main process). The engine opens no port
+  and gets only the files Lychnos passes it. The chat model never sees edit requests' pictures.
+- **Image engine and the network (checked 2026-12-06):** `sd-cli.exe` (master-1202-825c96f) links the Windows
+  socket library and contains an optional model downloader and remote offloading (`--mode`/`--script`/`--autodl`,
+  `--rpc-servers`; it can read `HF_TOKEN` and proxy variables). None of it runs without those options. Lychnos
+  builds the option list in one place (`images::engine_args`) and a test (`only_known_options_reach_the_engine`)
+  allows only the known options and fails if any of the online ones appear. Both engines are now started through
+  `server::keep_engine_private`, which also drops `HF_*` / `HUGGING_FACE*` tokens and proxy variables from their
+  environment (before: only `LLAMA_*` / `GGML_*` / `SD_*`); the start-up check of an engine (`--list-devices`)
+  uses the same list. The LoRA and embedding folders point at an always-empty
+  folder. Watching the engine's sockets during a create and an edit, alone and inside the app: no TCP or UDP
+  endpoints. Not yet enforced by Windows (roadmap, section 4).
+- **Demand ratings replace "fits / tight / too big":** Low, Medium, High demand, Not recommended. Recommendations pick
+  the best-quality model with low or medium demand (high only if nothing else runs). Before, a model had to fit
+  entirely in the graphics card, so on a 12 GB card with 32 GB RAM Stable Diffusion 1.5 was recommended over
+  Z-Image Turbo, which runs easily there partly in normal memory. Image models and MoE text models (`moe` in the
+  catalog, or "-A3B"/MoE/gpt-oss/Mixtral in a Hugging Face name) are rated as splitting well between the card and
+  RAM; dense text models are not. For image models split that way, all their files must also fit in RAM (as the
+  memory check before each image already required). Hugging Face sizes: the largest quality (Q8/Q6/Q5) when it's
+  low demand, otherwise the usual balanced size. Fixed on the way: the MoE detection pattern for Hugging Face names
+  contained a stray control character, so it never matched.
+- **A small graphics card is never rated worse than none:** a model shared between a card and normal memory gets
+  the better of two ratings, "shared with the card" and "all on the processor" (the part on the card only helps).
+  A test compares the same PC with and without a card.
+- **Licenses checked 2026-12-06** (Hugging Face API): FLUX.2-klein-4B, its GGUF conversion, the Qwen3-4B text
+  encoder and the FLUX.2 VAE repository are all Apache-2.0 and ungated; the model card encourages (does not require)
+  content filters for the 4B model. THIRD_PARTY_NOTICES names the model, the trademark and the user's responsibility.
+- **Fewer model switches:** when the loaded model could answer but another is set for the task, Lychnos asks
+  "Switch / Keep" (remembered per chat); a necessary switch (an image for a model that can't see) stays automatic.
+  The chat model stays loaded during image creation when both fit in the graphics card's memory.
+- **Chat:** the view no longer jumps while an answer arrives (it follows only when already at the bottom; a ↓
+  button returns there); a **?** next to the bar explains its buttons; error messages sit higher, clear of the
+  message box.
+
+### Second independent review before committing (2026-12-06)
+Two read-only reviews (backend; UI and docs): no high-severity findings. Fixed:
+- **Context sizes were judged by the model's speed** (a side effect of the demand ratings): on a processor-only
+  PC an ordinary model above ~9 GB got the smallest context on Auto, and above ~16 GB its sizes were greyed out as
+  "too big" with plenty of memory free. Context sizes are now judged by memory only (`models::memory_fit`), plus
+  one rule: an ordinary model that fits in the graphics card is not pushed out of it by Auto (`context::fit_at`).
+- **Two built-in models could never be downloaded** (already in 0.1.1): `qwen2.5-coder-7b` / `-14b` had a dot in their
+  ID, which the ID check refuses ("Unknown model."). Renamed to `qwen2-5-coder-…`; a test now checks every
+  built-in ID.
+- **Chat events reached the window with the wrong field name** (`chat_id` instead of `chatId`; already in 0.1.1): while
+  an answer or image was being made the window lost track of the chat, so after Stop or an error the next message
+  went to a new chat and ✏️ Edit did nothing. Fixed with `rename_all_fields` on `ChatEvent`.
+- **Keeping the chat model loaded on a built-in GPU** now also requires both models to fit in half of the PC's
+  memory (what a built-in GPU can use), not only in the memory free at that moment.
+- **Switch / Keep question:** the message, its attachments and the bar's buttons can't be changed while the
+  question is open (before, the text and files from before the question were sent). An answer given in a new chat
+  that was never sent no longer applies to the next new chat.
+- **Scrolling:** opening "Thought process" or a sources list at the bottom no longer jumps to the end; pictures
+  keep their size when a chat is drawn again, so a reader scrolled up keeps their place.
+- **Lychnos's own requests to its engine on 127.0.0.1 never use a proxy** set on the PC (`local_http`, `no_proxy`):
+  before, with `HTTP_PROXY` set and no `NO_PROXY`, chat requests could be sent through that proxy.
+- README colour legend corrected; wording of "too big" where it can also mean "very slow".
+Left as they are (low): the ↓ button, help panel and messages can overlap a tall message box with many attached
+files; a few ratings still differ between a built-in GPU and a card with its own memory for the same model; the
+image engine reads the picture to edit outside the sandbox (it is the sandboxed helper's re-saved copy, and the
+engine is memory-capped).
+
 ## 0.1.1 interface changes (2026-12-06)
 - Chat bar: one box with the message on top and Attach / Code / Image (+ shape) / Web as on-off buttons below;
   on = coloured, the text doesn't change; Stop is a red button.

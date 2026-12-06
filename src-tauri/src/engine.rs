@@ -417,8 +417,7 @@ fn probe(exe: &Path) -> Result<Vec<String>> {
         cmd.current_dir(dir);
     }
     for (k, _) in std::env::vars_os() {
-        let u = k.to_string_lossy().to_ascii_uppercase();
-        if u.starts_with("LLAMA_") || u.starts_with("GGML_") || u.starts_with("SD_") {
+        if crate::server::is_engine_setting(&k.to_string_lossy()) {
             cmd.env_remove(&k);
         }
     }

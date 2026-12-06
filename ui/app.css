@@ -269,9 +269,16 @@ select.chip { padding: 0 8px; color: var(--text); background: var(--panel-2); }
 .badge.on { background: color-mix(in srgb, var(--good) 15%, transparent); color: var(--good); }
 .badge.exp { background: color-mix(in srgb, var(--warn) 15%, transparent); color: var(--warn); }
 .fit { width: 9px; height: 9px; border-radius: 50%; display: inline-block; flex: none; }
-.fit.good { background: var(--good); }
-.fit.tight { background: var(--warn); }
+/* How demanding a model is on this PC. */
+.fit.low { background: var(--good); }
+.fit.medium { background: #0d9488; }
+.fit.high { background: var(--warn); }
 .fit.tooBig { background: var(--bad); }
+.demand { font-weight: 600; white-space: nowrap; }
+.demand.low { color: var(--good); }
+.demand.medium { color: #0d9488; }
+.demand.high { color: var(--warn); }
+.demand.tooBig { color: var(--bad); }
 
 .bar { display: flex; align-items: center; gap: 10px; font-size: 12px; color: var(--muted); }
 .bar .track { flex: 1; height: 6px; background: var(--panel-2); border-radius: 99px; overflow: hidden; }
@@ -328,7 +335,8 @@ body:has(.preview-banner) .screen, body:has(.preview-banner) #app { height: calc
 #modal-text { white-space: pre-wrap; overflow-wrap: anywhere; }
 .modal .actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 16px; }
 .toast {
-  position: fixed; bottom: 20px; left: 50%; transform: translateX(-50%);
+  /* Above the message box, so it never covers what the user is typing. */
+  position: fixed; bottom: 170px; left: 50%; transform: translateX(-50%);
   background: var(--text); color: var(--bg); padding: 10px 16px; border-radius: 10px;
   max-width: min(640px, calc(100% - 32px)); z-index: 11; box-shadow: 0 4px 20px rgb(0 0 0 / .2);
 }
@@ -348,12 +356,27 @@ h3.sub { font-size: 13.5px; margin: 14px 0 4px; }
 .image-progress .fill { height: 100%; background: var(--accent); transition: width .3s; }
 .created-images { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 8px; }
 .created-images img { max-width: min(512px, 100%); max-height: 512px; border-radius: 10px; cursor: zoom-in; display: block; }
+/* "Edit" on an image in the chat: shown when the pointer is over it. */
+.img-wrap { position: relative; display: inline-block; }
+.edit-btn { position: absolute; top: 6px; right: 6px; border: none; border-radius: 99px; padding: 3px 10px; font-size: 12px;
+  background: rgba(0, 0, 0, .65); color: #fff; cursor: pointer; opacity: 0; transition: opacity .15s; white-space: nowrap; }
+.img-wrap img { min-width: 96px; min-height: 64px; }
+.msg-atts .img-wrap .edit-btn { top: 4px; right: 4px; padding: 2px 8px; font-size: 11px; }
+.img-wrap:hover .edit-btn, .edit-btn:focus-visible { opacity: 1; }
+.att .edit-btn { background: rgba(0, 0, 0, .65); color: #fff; padding: 2px 8px; }
+.att.editing { border-color: var(--t-image); }
+.composer-tools[inert], .pending[inert] { opacity: .55; }
+/* Model roles: the loaded model could answer, but another one is set for this kind of message. */
+.switch-ask { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 13px; padding: 8px 10px;
+  margin: 8px max(16px, calc((100% - 820px) / 2)) 0; border: 1px solid var(--border); border-radius: 10px; background: var(--panel-2); }
+.switch-ask .text { flex: 1; min-width: 200px; }
 .model-filter { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; margin: 4px 0 8px; }
 .task-tag { font-size: 11px; font-weight: 600; padding: 1px 8px; border-radius: 99px; cursor: help; }
 .task-tag.chat { background: color-mix(in srgb, var(--accent) 15%, transparent); color: var(--accent); }
 .task-tag.coding { background: color-mix(in srgb, var(--warn) 15%, transparent); color: var(--warn); }
 .task-tag.vision { background: color-mix(in srgb, var(--good) 15%, transparent); color: var(--good); }
 .task-tag.image { background: color-mix(in srgb, var(--t-image) 15%, transparent); color: var(--t-image); }
+.task-tag.editing { background: color-mix(in srgb, var(--t-editing) 15%, transparent); color: var(--t-editing); }
 
 /* Setup → AI engines: text and image side by side, each in its own panel. */
 .engine-groups { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 14px; margin-top: 10px; }
@@ -373,11 +396,12 @@ h3.sub { font-size: 13.5px; margin: 14px 0 4px; }
 .more-builds[open] summary { margin-bottom: 2px; }
 
 /* Task colours, shared by the task tags, the task tiles, the model cards and the engine panels. */
-:root { --t-chat: var(--accent); --t-coding: var(--warn); --t-vision: var(--good); --t-image: #db2777; --t-none: var(--muted); }
+:root { --t-chat: var(--accent); --t-coding: var(--warn); --t-vision: var(--good); --t-image: #db2777; --t-editing: #7c3aed; --t-none: var(--muted); }
 .task-chat { --t: var(--t-chat); }
 .task-coding { --t: var(--t-coding); }
 .task-vision { --t: var(--t-vision); }
 .task-image { --t: var(--t-image); }
+.task-editing { --t: var(--t-editing); }
 .task-none { --t: var(--t-none); }
 
 /* Setup → Models for each task: one tile per task. */
@@ -406,9 +430,35 @@ h3.sub { font-size: 13.5px; margin: 14px 0 4px; }
 .mcard-notes { font-size: 12.5px; color: var(--muted); flex: 1; }
 .mcard-facts { font-size: 12px; color: var(--muted); display: flex; flex-wrap: wrap; gap: 4px 6px; align-items: center; }
 .mcard-facts .sep { opacity: .6; }
-.fit-note { display: inline-flex; align-items: center; gap: 5px; }
+.fit-note { display: inline; }
+.fit-note .fit { vertical-align: middle; margin-right: 4px; }
+.demand { white-space: nowrap; margin-right: 4px; }
 .mcard-foot { display: flex; justify-content: space-between; align-items: flex-end; gap: 10px; border-top: 1px solid var(--border); padding-top: 8px; margin-top: 2px; }
 .mcard-status { display: flex; flex-direction: column; gap: 2px; font-size: 12px; min-width: 0; }
 .mcard-status .status-on { color: var(--good); font-weight: 600; }
 .mcard-actions { display: flex; gap: 6px; flex-wrap: wrap; justify-content: flex-end; }
 .btn.small.primary { color: var(--accent-text); }
+
+/* Chat: go to the latest message */
+.to-bottom {
+  position: absolute; right: max(24px, calc((100% - 820px) / 2 - 8px)); bottom: 150px; z-index: 3;
+  width: 38px; height: 38px; border-radius: 50%; border: 1px solid var(--border);
+  background: var(--panel); color: var(--text); font-size: 18px; cursor: pointer;
+  box-shadow: 0 4px 14px rgb(0 0 0 / .25);
+}
+.to-bottom:hover { background: var(--panel-2); }
+
+/* Chat: help for the message bar */
+.help-chip { width: 30px; justify-content: center; padding: 0; font-weight: 700; }
+.composer-help {
+  position: absolute; left: max(16px, calc((100% - 820px) / 2)); right: max(16px, calc((100% - 820px) / 2));
+  bottom: 140px; z-index: 4; max-height: calc(100% - 180px); overflow-y: auto;
+  background: var(--panel); border: 1px solid var(--border); border-radius: 14px; padding: 14px 18px;
+  box-shadow: 0 8px 30px rgb(0 0 0 / .3); font-size: 13px;
+}
+.composer-help .help-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px; }
+.composer-help dl { margin: 0; display: grid; grid-template-columns: max-content 1fr; gap: 8px 14px; }
+.composer-help dt { font-weight: 600; white-space: nowrap; }
+.composer-help dd { margin: 0; color: var(--muted); }
+.composer-help dd b { color: var(--text); }
+.composer-help p { margin: 10px 0 0; }

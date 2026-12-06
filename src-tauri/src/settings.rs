@@ -20,6 +20,8 @@ pub struct Settings {
     pub image_engine: Option<String>,
     /// Model roles: the model for creating images (images.rs catalog id).
     pub image_model: Option<String>,
+    /// Model roles: the model for editing images (None = the image model, if it can edit).
+    pub edit_model: Option<String>,
     /// Context window in tokens (how much of the conversation the model can see). 0 = Auto:
     /// the largest size that fits this PC comfortably (see context.rs).
     pub ctx_size: u32,
@@ -45,6 +47,7 @@ impl Default for Settings {
             vision_model: None,
             image_engine: None,
             image_model: None,
+            edit_model: None,
             ctx_size: 0,
             auto_start: true,
             web_search: false,

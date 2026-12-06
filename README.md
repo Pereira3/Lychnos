@@ -48,8 +48,8 @@ Windows 10; the installer adds it only if it is missing.
 2. **Setup → AI engines → Text engine:** click **Install recommended**. Lychnos detects your hardware and picks
    the right build: CUDA for NVIDIA cards, Vulkan for AMD and Intel graphics, CPU otherwise. If that build does not
    work on your PC, it tries the next best one automatically.
-3. **Setup → Models:** pick a model and click **Download**. The colored dot shows how well it fits your PC
-   (green = fits, amber = tight, red = too big) and one is marked **Recommended**. Downloads can be cancelled
+3. **Setup → Models:** pick a model and click **Download**. The color shows how demanding it is for your PC
+   (green = low, teal = medium, amber = high, red = not recommended) and one is marked **Recommended**. Downloads can be cancelled
    and resume where they stopped.
 4. The AI starts by itself. The chat unlocks only when the model is loaded **and** has answered a test question.
 
@@ -60,7 +60,9 @@ Windows 10; the installer adds it only if it is missing.
   - **📎 Attach**: add files or images (see below). You can also drop files on the window or paste a screenshot.
   - **</> Code**: makes this chat a coding chat, answered by your coding model (see *Models for each task*). It
     can't see your project's files: paste or attach the code you're asking about.
-  - **🎨 Image**: your message becomes the description of a picture to create (see *Creating images*).
+  - **🎨 Image**: your message becomes the description of a picture to create, or of a change to a picture (see
+    *Creating and editing images*).
+  - **?**: explains these buttons.
   - **🌐 Web**: lets the AI search the internet (see *Web search*).
 - **Chats list:** search across all chats, rename ✎, export as Markdown ⤓, delete ✕.
 - **Start / Stop** (top right): the AI uses a lot of memory while running; stop it to free memory.
@@ -79,10 +81,20 @@ Windows 10; the installer adds it only if it is missing.
 | **Coding** | Chats with **</> Code** on (unset = the chat model) |
 | **Reading images** | Chats with images (unset = the chat model, if it can see images) |
 | **Creating images** | Messages sent with **🎨 Image** on |
+| **Editing images** | **🎨 Image** on, with a picture to change (unset = automatic: a downloaded model that can edit) |
 
 Each task shows the best model for your PC, with a button to use or download it. Usually only one model fits in
 memory, so when a chat needs a different one Lychnos loads it first (a few seconds to a minute) and says so in the
-chat. In **Setup → Models**, each model card says what it is best at, and the buttons above the list filter by task.
+chat. When the model already loaded could answer too (for example a model that reads images, in a chat without
+images), Lychnos asks whether to switch or keep it, and remembers the answer for that chat until it is closed. The top bar always shows
+which model is loaded. In **Setup → Models**, each model card says what it is best at, and the buttons above the list
+filter by task.
+
+**How demanding each model is on your PC.** Every model is rated from your hardware: **Low demand** (runs easily),
+**Medium demand** (uses a good part of the memory, still runs well), **High demand** (works, but uses most of the
+memory or runs slower) or **Not recommended** (too big, or would be very slow). The recommendation is the best-quality
+model with low or medium demand. A model that doesn't fit in the graphics card's own memory can run partly in normal
+memory: image models and "MoE" text models (e.g. 30B-A3B) still run well that way, other text models slow down.
 
 ### Attaching files and images
 
@@ -95,15 +107,26 @@ Up to 10 files per message: text and code files, PDF, Word (.docx), and images (
   *Security notes*). Text inside a file can still try to mislead the AI, so be careful with files from unknown
   sources.
 
-### Creating images (optional)
+### Creating and editing images (optional)
 
 1. **Setup → AI engines → Image engine:** click **Install recommended** (a separate engine, stable-diffusion.cpp).
-2. **Setup → Models:** download an image model (filter **Creating images**). **Z-Image Turbo** gives the best
-   pictures; **Stable Diffusion 1.5** is small, for PCs with little memory.
+2. **Setup → Models:** download an image model (filter **Creating images**). **Z-Image Turbo** gives the best new
+   pictures; **FLUX.2 [klein] 4B** creates and also **edits** pictures; **Stable Diffusion 1.5** is small, for PCs
+   with little memory.
 3. In a chat, turn on **🎨 Image**, choose **Square**, **Wide** or **Tall**, describe the picture and press Send.
    Progress shows each step; **Stop** cancels. Click a created image to open it in your image viewer.
+4. **To edit a picture:** with **🎨 Image** on, attach the picture (or click **✏️ Edit** on a picture in the chat)
+   and describe the change, e.g. "make it night" or "remove the car". The new picture keeps the original's shape.
+   Editing needs a model that can edit, and works as soon as one is downloaded (to choose between several:
+   Setup → Models for each task → **Editing images**). Z-Image Turbo and Stable Diffusion 1.5 can only create.
+   Pictures you edit are processed on this PC like everything else.
 
-Creating an image needs a lot of memory, so the chat model is unloaded first (turning 🎨 Image off loads it again).
+What you create or edit is your responsibility: follow the model's license (shown in Setup) and the law, and
+don't alter pictures of real people without their consent.
+
+Creating an image needs a lot of memory. If the chat model and the image model fit together (a graphics card with
+enough memory of its own), the chat model stays loaded; otherwise it is unloaded first (turning 🎨 Image off loads
+it again).
 Before each image Lychnos checks the memory that is free: if the full size doesn't fit it makes a smaller image
 (and says so), and if even that doesn't fit it refuses rather than slow your PC down. Expect about 1–2 minutes per
 image on a built-in GPU, less with a graphics card, longer on CPU only. Each image model has its own license, shown
@@ -229,15 +252,21 @@ Things to be aware of with web search on:
   created, and only runs engine files your account owns, so other accounts on the PC can't read your chats or
   slip in their own program. Network folders are refused.
 - The engines ignore any `LLAMA_*` / `GGML_*` / `SD_*` settings made on the PC for other llama.cpp or
-  stable-diffusion.cpp programs, so they can't silently reconfigure them.
+  stable-diffusion.cpp programs, so they can't silently reconfigure them. Hugging Face tokens (`HF_*`) and proxy
+  settings on the PC are not passed to them either.
 - **Attached files** (PDF, Word, images) are opened only by a separate helper running in a Windows sandbox
   (AppContainer) with no network, no access to your files and no permission to start programs, plus time and
   memory limits. A malformed or hostile file can't reach your data or crash Lychnos. If the sandbox can't be
   created, these files are refused (plain text files still work). Document text is shown to the AI as untrusted,
   like web pages.
-- **Creating images** runs the image engine as a separate program that makes one picture and exits: no network
-  port, the description passed in a file (not on the command line), a memory limit, and it is ended by Windows if
-  Lychnos closes or crashes. Created images are saved again by the sandboxed helper, which drops the hidden text
+- **Creating and editing images** runs the image engine as a separate program that makes one picture and exits: no
+  network port, the description passed in a file (not on the command line), a memory limit, and it is ended by
+  Windows if Lychnos closes or crashes. The engine program (stable-diffusion.cpp) does contain optional features
+  that can go online (a model downloader and remote offloading); they only work when asked for with specific
+  options, Lychnos never passes those options (an automated test checks the exact list it does pass), and a watch
+  of the engine while creating and editing showed no network connections. It is not yet blocked from the network
+  by Windows itself; that is in the [roadmap](ROADMAP.md). A picture being edited is copied into a temporary work folder for the engine
+  (removed afterwards); only images Lychnos already stored in the chat (re-saved by the sandboxed helper) are used. Created images are saved again by the sandboxed helper, which drops the hidden text
   (including your description) that the engine writes into the file.
 - Models are `.gguf` data files, not programs, and are checked before use. The built-in models are pinned to an
   exact version and fingerprint, and models you add are pinned when you add them. Like any file format, though,
@@ -294,7 +323,7 @@ This folder is the **source code**. People who just want to use Lychnos only nee
 
 Engine install and recommendation, model download (built-in list or any Hugging Face GGUF link), memory and
 context safeguards, start/stop, streaming chat with saved history, optional web search with prompt-injection
-defences, attachments read in a sandbox, a model per task, image creation, signed in-app updates.
+defences, attachments read in a sandbox, a model per task, image creation and editing, signed in-app updates.
 See [ROADMAP.md](ROADMAP.md) for what's next and [docs/HISTORY.md](docs/HISTORY.md) for what was built and why.
 
 ### Building

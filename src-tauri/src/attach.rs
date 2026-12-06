@@ -386,6 +386,15 @@ pub fn commit(paths: &Paths, chat_id: &str, ids: &[String]) -> Result<Vec<Attach
     Ok(out)
 }
 
+/// Undoes `commit` for one attachment (the message couldn't be saved): back to "pending", ready to send again.
+pub fn uncommit(paths: &Paths, chat_id: &str, id: &str) -> Result<()> {
+    if !valid_id(id) {
+        bail!("unknown attachment");
+    }
+    fs::rename(files_root(paths, chat_id)?.join(id), pending_root(paths).join(id))?;
+    Ok(())
+}
+
 /// Removes an attachment that was added but not sent.
 pub fn discard(paths: &Paths, id: &str) -> Result<()> {
     if !valid_id(id) {
@@ -397,6 +406,31 @@ pub fn discard(paths: &Paths, id: &str) -> Result<()> {
     }
     Ok(())
 }
+
+/// For editing: a fresh copy of a stored image for the image engine (into its work folder).
+pub fn copy_image_for_engine(paths: &Paths, chat_id: &str, a: &Attachment, dest: &Path) -> Result<()> {
+    if a.kind != "image" {
+        bail!("only images can be edited");
+    }
+    copy_plain(&stored_dir(paths, chat_id, &a.id)?.join("image.png"), dest)
+}
+
+/// Copies a file Lychnos stored, without following links (only plain files), size-capped.
+fn copy_plain(from: &Path, to: &Path) -> Result<()> {
+    use std::io::Read;
+    let src = open_plain(from)?;
+    let mut dst = fs::File::create(to)?;
+    let copied = std::io::copy(&mut src.take(MAX_IMAGE_COPY + 1), &mut dst)?;
+    if copied > MAX_IMAGE_COPY {
+        drop(dst);
+        let _ = fs::remove_file(to);
+        bail!("the image is too large");
+    }
+    Ok(())
+}
+
+/// Largest stored image file copied for editing (stored images are at most 1280 px, re-encoded).
+const MAX_IMAGE_COPY: u64 = 64 * 1024 * 1024;
 
 /// The folder of a sent attachment.
 pub fn stored_dir(paths: &Paths, chat_id: &str, id: &str) -> Result<PathBuf> {

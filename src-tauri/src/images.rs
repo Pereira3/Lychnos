@@ -35,6 +35,9 @@ pub struct ImageModel {
     /// Memory needed while making an image (GB), measured: [at the full size, at the small size].
     #[serde(alias = "need_gb")]
     pub need_gb: [f64; 2],
+    /// The same while editing (the picture being changed takes memory too); None = as when creating.
+    #[serde(default, alias = "edit_need_gb")]
+    pub edit_need_gb: Option<[f64; 2]>,
     #[serde(alias = "gpu_score")]
     pub gpu_score: u32,
     #[serde(alias = "cpu_score")]
@@ -46,6 +49,9 @@ pub struct ImageModel {
     pub sampler: Option<String>,
     /// Longest side of the image, in pixels: [full size (with a GPU), small size (CPU only, or to fit memory)].
     pub side: [u32; 2],
+    /// Can also change an image the user gives it (not only create new ones).
+    #[serde(default)]
+    pub edits: bool,
     pub files: Vec<Part>,
 }
 
@@ -66,6 +72,15 @@ impl ImageModel {
     /// Memory needed with this engine build: the full size with a GPU, the small size on CPU.
     pub fn need_for(&self, hw: &Hardware, build: Option<&Build>) -> f64 {
         if uses_gpu(hw, build) { self.need_gb[0] } else { self.need_gb[1] }
+    }
+
+    /// The model as used for editing: with the memory measured for edits.
+    pub fn for_editing(&self) -> ImageModel {
+        let mut m = self.clone();
+        if let Some(need) = self.edit_need_gb {
+            m.need_gb = need;
+        }
+        m
     }
 
     pub fn download_gb(&self) -> f64 {
@@ -125,15 +140,70 @@ pub fn partial_bytes(paths: &Paths, m: &ImageModel) -> u64 {
         .sum()
 }
 
-/// The best-scoring image model that fits comfortably.
+/// The best-quality image model this PC runs well (see `models::best_quality`).
 pub fn recommend(hw: &Hardware, build: Option<&Build>) -> Option<String> {
     let gpu = uses_gpu(hw, build);
-    catalog()
-        .into_iter()
-        .map(|m| (if gpu { m.gpu_score } else { m.cpu_score }, m))
-        .filter(|(score, m)| *score > 0 && fit(m.need_for(hw, build), hw, build).0 == Fit::Good)
-        .max_by_key(|(score, _)| *score)
-        .map(|(_, m)| m.id)
+    crate::models::best_quality(catalog().into_iter().filter_map(|m| {
+        let score = if gpu { m.gpu_score } else { m.cpu_score };
+        (score > 0).then(|| (score, fit_for(&m, hw, build).0, m.id))
+    }))
+}
+
+/// The model used for editing: the one chosen for "Editing images"; else the image model, if it can
+/// edit; else the best downloaded model that can (so editing works as soon as one is downloaded).
+pub fn editing_model(paths: &Paths, chosen: Option<&str>, image_model: Option<&str>) -> Option<ImageModel> {
+    let usable = |m: &ImageModel| m.edits && is_installed(paths, m);
+    chosen
+        .and_then(find)
+        .filter(usable)
+        .or_else(|| image_model.and_then(find).filter(usable))
+        .or_else(|| catalog().into_iter().filter(usable).max_by_key(|m| m.gpu_score))
+}
+
+/// The best-quality model for editing images (only models that can edit).
+pub fn recommend_editing(hw: &Hardware, build: Option<&Build>) -> Option<String> {
+    let gpu = uses_gpu(hw, build);
+    crate::models::best_quality(catalog().into_iter().filter(|m| m.edits).map(|m| m.for_editing()).filter_map(|m| {
+        let score = if gpu { m.gpu_score } else { m.cpu_score };
+        (score > 0).then(|| (score, fit_for(&m, hw, build).0, m.id))
+    }))
+}
+
+/// How demanding an image model is on this PC. The engine moves image models to the graphics card
+/// piece by piece, so they run well split between its memory and normal memory. If the full size is
+/// too much, the smaller size is judged (Lychnos makes smaller images when memory is short). On the
+/// processor alone images take minutes, so that is never better than "high".
+pub fn fit_for(m: &ImageModel, hw: &Hardware, build: Option<&Build>) -> (Fit, String) {
+    if uses_gpu(hw, build) {
+        // Split between a graphics card and normal memory, the engine also keeps all of the model's
+        // files in normal memory (see `plan`): they must fit there comfortably too.
+        let judge = |need: f64| {
+            let (f, note) = fit(need, hw, build, true);
+            let split = hw.best_gpu().is_some_and(|g| !g.integrated && need > g.vram_gb * 0.95);
+            let files = (m.download_gb() + 1.0) / hw.ram_gb.max(1.0);
+            match () {
+                _ if split && files > 0.5 => (Fit::TooBig, "Too big for this PC's memory".to_string()),
+                _ if split && files > 0.35 && f < Fit::High => {
+                    (Fit::High, "Partly on the graphics card; its files also take much of the normal memory".to_string())
+                }
+                _ => (f, note),
+            }
+        };
+        let full = judge(m.need_gb[0]);
+        if full.0.comfortable() {
+            return full;
+        }
+        let small = judge(m.need_gb[1]);
+        if small.0 < full.0 {
+            return (small.0, format!("{} (at a smaller image size)", small.1));
+        }
+        return full;
+    }
+    let (f, note) = fit(m.need_gb[1], hw, build, true);
+    if f == Fit::TooBig {
+        return (f, note);
+    }
+    (Fit::High, "Works on the processor alone: a few minutes per image".into())
 }
 
 pub async fn download(app: &AppHandle, http: &reqwest::Client, paths: &Paths, m: &ImageModel, cancel: Arc<AtomicBool>) -> Result<()> {
@@ -183,6 +253,8 @@ fn uses_gpu(hw: &Hardware, build: Option<&Build>) -> bool {
 #[derive(Debug, PartialEq)]
 pub struct Plan {
     pub size: (u32, u32),
+    /// Longest side chosen (full or small size).
+    pub side: u32,
     /// Part of the model stays in normal memory (a graphics card with too little memory of its own).
     pub offload: bool,
     /// Cap on the engine's own working memory (bytes): it is stopped rather than crowd out the PC.
@@ -225,7 +297,7 @@ pub fn plan(m: &ImageModel, hw: &Hardware, build: Option<&Build>, available_ram_
         );
     }
     let ram_free = ram_free.max(1.0);
-    Ok(Plan { size: size_for(side, shape), offload, memory_limit: (ram_free * 1024.0 * 1024.0 * 1024.0) as u64, note })
+    Ok(Plan { size: size_for(side, shape), side, offload, memory_limit: (ram_free * 1024.0 * 1024.0 * 1024.0) as u64, note })
 }
 
 /// Removes `<lora:name:weight>` tags: in the description they would make the engine look for and
@@ -239,6 +311,39 @@ pub fn without_engine_tags(prompt: &str) -> String {
         s = TAG.replace_all(&s, "").into_owned();
     }
     s.trim().to_string()
+}
+
+/// Whether the image model fits beside the loaded chat model, so the chat model can stay loaded (no
+/// wait to load it again after the image). With a graphics card that has its own memory, both must
+/// fit in that memory with room to spare. A built-in GPU can use about half of the PC's memory, so
+/// both must fit in that half. On the processor, the free-memory check (`plan`, which sees the
+/// memory the chat model takes) decides.
+pub fn fits_beside(m: &ImageModel, hw: &Hardware, build: Option<&Build>, chat_gb: f64) -> bool {
+    match build.filter(|b| b.uses_gpu).and_then(|_| hw.best_gpu()) {
+        Some(g) if !g.integrated => chat_gb + m.need_gb[0] <= g.vram_gb * 0.9,
+        Some(_) => chat_gb + m.need_gb[0] <= hw.ram_gb * 0.5,
+        None => true,
+    }
+}
+
+/// For an edit: the size of the new image, with the shape of the picture being changed.
+pub fn size_like(long: u32, (w, h): (u32, u32)) -> (u32, u32) {
+    let (w, h) = (w.max(1) as u64, h.max(1) as u64);
+    let short = |a: u64, b: u64| ((long as u64 * b / a) / 64 * 64).max(64) as u32;
+    if w >= h { (long, short(w, h)) } else { (short(h, w), long) }
+}
+
+/// Width and height of a PNG Lychnos stored, read from its header (the picture itself is not decoded
+/// here: images are only decoded by the isolated file reader).
+pub fn png_size(path: &Path) -> Result<(u32, u32)> {
+    use std::io::Read;
+    let mut head = [0u8; 24];
+    std::fs::File::open(path)?.read_exact(&mut head)?;
+    if head[..8] != [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a] || &head[12..16] != b"IHDR" {
+        bail!("the image is not a PNG");
+    }
+    let n = |i: usize| u32::from_be_bytes([head[i], head[i + 1], head[i + 2], head[i + 3]]);
+    Ok((n(16), n(20)))
 }
 
 /// Image shapes offered in the chat.
@@ -259,6 +364,49 @@ pub enum Progress {
     Finishing,
 }
 
+/// Everything the image engine is started with. It can also download models and use other computers
+/// (`--mode dgl --script … --autodl on`, `--rpc-servers`), but only when started with those options:
+/// Lychnos passes this fixed list and nothing else (see the test `only_known_options_reach_the_engine`).
+/// The description is in a file, so its words can never become options.
+fn engine_args(paths: &Paths, m: &ImageModel, plan: &Plan, work: &Path, reference: Option<&Path>) -> Result<Vec<std::ffi::OsString>> {
+    let mut args: Vec<std::ffi::OsString> = Vec::new();
+    let mut add = |flag: &str, value: &std::ffi::OsStr| {
+        args.push(flag.into());
+        args.push(value.into());
+    };
+    for p in &m.files {
+        let f = flag(&p.part).ok_or_else(|| anyhow!("unknown model part '{}'", p.part))?;
+        let path = part_path(paths, &m.id, p);
+        if crate::paths::is_link(&path) {
+            bail!("a file of this image model is a link; delete the model in Setup and download it again");
+        }
+        add(f, path.as_os_str());
+    }
+    let (width, height) = plan.size;
+    add("--prompt-file", work.join("prompt.txt").as_os_str());
+    add("--output", work.join("image.png").as_os_str());
+    add("--steps", m.steps.to_string().as_ref());
+    add("--cfg-scale", m.cfg_scale.to_string().as_ref());
+    add("--width", width.to_string().as_ref());
+    add("--height", height.to_string().as_ref());
+    add("--seed", "-1".as_ref()); // a new image every time
+    // Extra model files (LoRA) are never loaded: tags asking for them are removed from the description,
+    // and the engine's LoRA folder is an empty folder. Likewise for SD 1.x "embeddings" (looked up by
+    // words of the description).
+    add("--lora-model-dir", work.join("empty").as_os_str());
+    add("--embd-dir", work.join("empty").as_os_str());
+    if let Some(r) = reference {
+        add("--ref-image", r.as_os_str());
+    }
+    if let Some(s) = &m.sampler {
+        add("--sampling-method", s.as_ref());
+    }
+    if plan.offload {
+        args.push("--offload-to-cpu".into());
+    }
+    Ok(args)
+}
+
 /// Runs the engine and returns the PNG it wrote (in `work`).
 #[allow(clippy::too_many_arguments)]
 pub async fn generate(
@@ -268,49 +416,18 @@ pub async fn generate(
     prompt: &str,
     plan: &Plan,
     work: &Path,
+    // For an edit: the picture to change (a copy in `work`).
+    reference: Option<&Path>,
     on_progress: impl Fn(Progress),
     cancel: Arc<AtomicBool>,
 ) -> Result<PathBuf> {
-    let (width, height) = plan.size;
-    std::fs::create_dir_all(work)?;
-    let prompt_file = work.join("prompt.txt");
-    std::fs::write(&prompt_file, without_engine_tags(prompt))?;
+    std::fs::create_dir_all(work.join("empty"))?;
+    std::fs::write(work.join("prompt.txt"), without_engine_tags(prompt))?;
     let out = work.join("image.png");
 
     let mut cmd = tokio::process::Command::new(engine.server_exe());
-    // stable-diffusion.cpp and ggml read settings from SD_* / GGML_* environment variables; settings
-    // made on this PC for other uses must not change how Lychnos runs it.
-    for (k, _) in std::env::vars_os() {
-        let u = k.to_string_lossy().to_ascii_uppercase();
-        if u.starts_with("SD_") || u.starts_with("GGML_") || u.starts_with("LLAMA_") {
-            cmd.env_remove(&k);
-        }
-    }
-    for p in &m.files {
-        let f = flag(&p.part).ok_or_else(|| anyhow!("unknown model part '{}'", p.part))?;
-        let path = part_path(paths, &m.id, p);
-        if crate::paths::is_link(&path) {
-            bail!("a file of this image model is a link; delete the model in Setup and download it again");
-        }
-        cmd.arg(f).arg(path);
-    }
-    cmd.arg("--prompt-file").arg(&prompt_file)
-        .arg("--output").arg(&out)
-        .args(["--steps", &m.steps.to_string()])
-        .args(["--cfg-scale", &m.cfg_scale.to_string()])
-        .args(["--width", &width.to_string(), "--height", &height.to_string()])
-        .args(["--seed", "-1"]) // a new image every time
-        // Extra model files (LoRA) are never loaded: tags asking for them are removed from the
-        // description, and the engine's LoRA folder is the empty work folder.
-        .arg("--lora-model-dir").arg(work)
-        // Likewise for SD 1.x "embeddings" (looked up by words of the description).
-        .arg("--embd-dir").arg(work);
-    if let Some(s) = &m.sampler {
-        cmd.args(["--sampling-method", s]);
-    }
-    if plan.offload {
-        cmd.arg("--offload-to-cpu");
-    }
+    crate::server::keep_engine_private(&mut cmd);
+    cmd.args(engine_args(paths, m, plan, work, reference)?);
     let log_path = paths.logs().join(if crate::paths::is_preview() { "image-engine-preview.log" } else { "image-engine.log" });
     let mut log = std::fs::File::create(&log_path).context("cannot create the image engine log")?;
     cmd.current_dir(&engine.bin_dir)
@@ -500,6 +617,121 @@ mod tests {
         // Graphics card too small, and the model's files don't fit in the free normal memory: refused
         // up front (16 GB PC, 8 GB card, 8 GB free: the budget looks fine, but ~7.7 GB of files > 6 GB).
         assert!(plan(&z, &pc(16.0, Some(gpu(8.0, false))), vulkan, 8.0, "square").is_err());
+    }
+
+    #[test]
+    fn recommends_the_best_quality_the_pc_runs_well() {
+        use crate::hardware::{Gpu, Vendor};
+        let pc = |ram: f64, vram: f64| Hardware {
+            cpu_name: "x".into(),
+            cpu_cores: 8,
+            ram_gb: ram,
+            avx2: true,
+            gpus: vec![Gpu { name: "g".into(), vendor: Vendor::Nvidia, vram_gb: vram, integrated: false }],
+        };
+        let vulkan = crate::engine::find("sd-vulkan");
+        // A 12 GB graphics card with 32 GB RAM (e.g. RTX 4070 Super): Z-Image Turbo, not SD 1.5.
+        let z = find("z-image-turbo").unwrap();
+        assert!(fit_for(&z, &pc(32.0, 12.0), vulkan).0.comfortable());
+        assert_eq!(recommend(&pc(32.0, 12.0), vulkan).as_deref(), Some("z-image-turbo"));
+        // A 4 GB card with 8 GB RAM: only the small model runs well.
+        assert_eq!(recommend(&pc(8.0, 4.0), vulkan).as_deref(), Some("sd15"));
+        // Editing: only models that can edit are ever recommended for it.
+        let edit = recommend_editing(&pc(32.0, 12.0), vulkan);
+        assert!(edit.as_ref().is_some_and(|id| find(id).unwrap().edits));
+        // Editing is judged with the memory measured for edits (more than for creating).
+        let klein = find("flux2-klein-4b").unwrap();
+        assert!(klein.for_editing().need_gb[0] > klein.need_gb[0]);
+        assert!(fit_for(&klein.for_editing(), &pc(32.0, 12.0), vulkan).0.comfortable());
+        assert_eq!(edit.as_deref(), Some("flux2-klein-4b"));
+    }
+
+    #[test]
+    fn edits_keep_the_picture_shape() {
+        assert_eq!(size_like(1024, (1280, 960)), (1024, 768));
+        assert_eq!(size_like(1024, (720, 1280)), (576, 1024));
+        assert_eq!(size_like(512, (1000, 1000)), (512, 512));
+        // Extreme shapes never give a side of 0.
+        assert_eq!(size_like(512, (5000, 10)), (512, 64));
+    }
+
+    #[test]
+    fn png_size_reads_only_the_header() {
+        let dir = std::env::temp_dir().join(format!("lychnos-png-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("a.png");
+        let mut head = vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13];
+        head.extend_from_slice(b"IHDR");
+        head.extend_from_slice(&640u32.to_be_bytes());
+        head.extend_from_slice(&480u32.to_be_bytes());
+        std::fs::write(&p, &head).unwrap();
+        assert_eq!(png_size(&p).unwrap(), (640, 480));
+        std::fs::write(&p, b"GIF89a not a png at all.").unwrap();
+        assert!(png_size(&p).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn chat_model_stays_loaded_only_when_both_fit() {
+        use crate::hardware::{Gpu, Vendor};
+        let z = find("z-image-turbo").unwrap();
+        let vulkan = crate::engine::find("sd-vulkan");
+        let card = |vram: f64| Hardware {
+            cpu_name: "x".into(),
+            cpu_cores: 8,
+            ram_gb: 32.0,
+            avx2: true,
+            gpus: vec![Gpu { name: "g".into(), vendor: Vendor::Nvidia, vram_gb: vram, integrated: false }],
+        };
+        assert!(!fits_beside(&z, &card(12.0), vulkan, 6.0));
+        assert!(fits_beside(&z, &card(24.0), vulkan, 6.0));
+        // A built-in GPU shares the PC's memory and can use about half of it.
+        let built_in = |ram: f64| Hardware {
+            ram_gb: ram,
+            gpus: vec![Gpu { name: "g".into(), vendor: Vendor::Intel, vram_gb: 0.1, integrated: true }],
+            ..card(0.0)
+        };
+        let klein = find("flux2-klein-4b").unwrap().for_editing();
+        assert!(!fits_beside(&klein, &built_in(64.0), vulkan, 21.0)); // 21 + 17 GB is more than half of 64 GB
+        assert!(fits_beside(&klein, &built_in(64.0), vulkan, 6.0));
+    }
+
+    #[test]
+    fn only_known_options_reach_the_engine() {
+        // Privacy: the engine can go online only with options Lychnos never passes. Every option must
+        // be on this list, and every value must be Lychnos's own (a path in its folders, or a number).
+        const ALLOWED: [&str; 15] = [
+            "--model", "--diffusion-model", "--vae", "--llm", "--prompt-file", "--output", "--steps", "--cfg-scale",
+            "--width", "--height", "--seed", "--lora-model-dir", "--embd-dir", "--ref-image", "--sampling-method",
+        ];
+        let paths = Paths::new(std::path::PathBuf::from(r"C:\data"));
+        let work = paths.folder("images").join("work-1");
+        for m in catalog() {
+            for (offload, reference) in [(false, None), (true, Some(work.join("source.png")))] {
+                let plan = Plan { size: (1024, 768), side: 1024, offload, memory_limit: 1, note: None };
+                let args: Vec<String> = engine_args(&paths, &m, &plan, &work, reference.as_deref())
+                    .unwrap()
+                    .into_iter()
+                    .map(|a| a.to_string_lossy().into_owned())
+                    .collect();
+                let mut i = 0;
+                while i < args.len() {
+                    if args[i] == "--offload-to-cpu" {
+                        i += 1;
+                        continue;
+                    }
+                    assert!(ALLOWED.contains(&args[i].as_str()), "{}: unexpected option {}", m.id, args[i]);
+                    let value = &args[i + 1];
+                    let ours = value.starts_with(r"C:\data") || value == "-1" || value.parse::<f64>().is_ok() || m.sampler.as_deref() == Some(value.as_str());
+                    assert!(ours, "{}: unexpected value {value} for {}", m.id, args[i]);
+                    i += 2;
+                }
+                for never in ["--script", "--mode", "-M", "--autodl", "--rpc-servers", "--allow-download-host", "--allow-download-dir"] {
+                    assert!(!args.iter().any(|a| a == never), "{}: {never} must never be passed", m.id);
+                }
+                assert_eq!(args.iter().any(|a| a == "--ref-image"), reference.is_some());
+            }
+        }
     }
 
     #[test]

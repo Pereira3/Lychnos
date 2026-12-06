@@ -29,6 +29,9 @@ pub struct CatalogModel {
     pub gpu_score: u32,
     #[serde(alias = "cpu_score")]
     pub cpu_score: u32,
+    /// Mixture-of-experts model: stays fast when partly in normal memory (see `fit`).
+    #[serde(default)]
+    pub moe: bool,
     /// Preference for the "Reading images" role, [with a GPU, CPU only]; absent = never recommended.
     #[serde(default, alias = "vision_score", skip_serializing_if = "Option::is_none")]
     pub vision_score: Option<[u32; 2]>,
@@ -122,47 +125,147 @@ pub fn save_custom(paths: &Paths, m: &CatalogModel) -> Result<()> {
     crate::paths::write_atomic(&sidecar(paths, &m.id), serde_json::to_string_pretty(m)?.as_bytes())
 }
 
-#[derive(Serialize, Clone, Copy, Debug, PartialEq, Eq)]
+/// How demanding a model is for this PC. Lychnos recommends the best-quality model with a low or
+/// medium demand, so a capable PC gets a capable model; "high" still works, but uses most of the
+/// memory or is slower; "too big" would not run well.
+#[derive(Serialize, Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(rename_all = "camelCase")]
 pub enum Fit {
-    Good,
-    Tight,
+    Low,
+    Medium,
+    High,
     TooBig,
 }
 
-/// How well a model of `need_gb` fits, given the hardware and the engine build in use.
-pub fn fit(need_gb: f64, hw: &Hardware, build: Option<&Build>) -> (Fit, String) {
+impl Fit {
+    /// Runs well on this PC: what recommendations choose from first.
+    pub fn comfortable(self) -> bool {
+        self <= Fit::Medium
+    }
+}
+
+/// Speed on the processor: large models that use all their weights for every word are slow there
+/// (mixture-of-experts models only use a few experts per word, so they stay usable).
+fn processor_speed(need_gb: f64, splits_well: bool) -> Fit {
+    match (splits_well, need_gb) {
+        (false, n) if n > 16.0 => Fit::TooBig,
+        (false, n) if n > 9.0 => Fit::High,
+        _ => Fit::Low,
+    }
+}
+
+/// How much of the PC's normal memory a model takes when all of it is there.
+fn by_ram(need_gb: f64, ram: f64) -> Fit {
+    if need_gb <= ram * 0.35 {
+        Fit::Low
+    } else if need_gb <= ram * 0.5 {
+        Fit::Medium
+    } else if need_gb <= ram * 0.65 {
+        Fit::High
+    } else {
+        Fit::TooBig
+    }
+}
+
+/// The memory of a graphics card with its own memory that the build in use can run on.
+fn card_gb(hw: &Hardware, build: Option<&Build>) -> Option<f64> {
+    build.filter(|b| b.uses_gpu).and_then(|_| hw.best_gpu()).filter(|g| !g.integrated).map(|g| g.vram_gb)
+}
+
+/// Whether something that needs `need_gb` fits entirely in the graphics card's own memory.
+pub fn card_holds(need_gb: f64, hw: &Hardware, build: Option<&Build>) -> bool {
+    card_gb(hw, build).is_some_and(|vram| need_gb <= vram * 0.95)
+}
+
+/// Memory only, without judging speed: how much of this PC's memory `need_gb` takes. Used for
+/// context sizes, where the model is already chosen and only the memory changes.
+pub fn memory_fit(need_gb: f64, hw: &Hardware, build: Option<&Build>) -> Fit {
+    let whole_in_ram = by_ram(need_gb, hw.ram_gb);
+    let Some(vram) = card_gb(hw, build) else { return whole_in_ram };
+    let in_ram = need_gb - vram * 0.95;
+    let with_card = if need_gb <= vram * 0.8 {
+        Fit::Low
+    } else if in_ram <= hw.ram_gb * 0.4 {
+        Fit::Medium
+    } else if in_ram <= hw.ram_gb * 0.5 {
+        Fit::High
+    } else {
+        Fit::TooBig
+    };
+    with_card.min(whole_in_ram)
+}
+
+/// Everything on the processor, where big models are slow.
+fn on_processor(need_gb: f64, ram: f64, splits_well: bool) -> (Fit, String) {
+    let by_memory = by_ram(need_gb, ram);
+    let by_speed = processor_speed(need_gb, splits_well);
+    match by_memory.max(by_speed) {
+        Fit::Low => (Fit::Low, format!("Runs on the processor ({ram} GB RAM)")),
+        Fit::Medium => (Fit::Medium, "Runs on the processor, using a good part of the memory".into()),
+        Fit::High => (Fit::High, "Works on the processor, but slowly or with most of the memory".into()),
+        Fit::TooBig if by_speed == Fit::TooBig && by_memory != Fit::TooBig => (Fit::TooBig, "Would be very slow on the processor".into()),
+        Fit::TooBig => (Fit::TooBig, "Too big for this PC's memory".into()),
+    }
+}
+
+/// How demanding a model that needs `need_gb` is on this PC, with the engine build in use.
+/// `splits_well`: the model stays fast when part of it is kept in normal memory instead of the
+/// graphics card's own memory (mixture-of-experts text models; image models, which the engine
+/// moves to the graphics card piece by piece).
+pub fn fit(need_gb: f64, hw: &Hardware, build: Option<&Build>, splits_well: bool) -> (Fit, String) {
     let ram = hw.ram_gb;
     let gpu = build.filter(|b| b.uses_gpu).and_then(|_| hw.best_gpu());
     match gpu {
+        // A graphics card with its own memory: best inside it; what doesn't fit goes to normal memory.
         Some(g) if !g.integrated => {
-            if need_gb <= g.vram_gb * 0.95 {
-                (Fit::Good, format!("Fits in the GPU's {} GB", g.vram_gb))
-            } else if need_gb <= g.vram_gb + ram * 0.5 {
-                (Fit::Tight, "Partly on the GPU, partly in RAM: works, but slower".into())
-            } else {
+            let vram = g.vram_gb;
+            let on_card = vram * 0.95;
+            if need_gb <= vram * 0.8 {
+                return (Fit::Low, format!("Runs on the graphics card ({vram} GB)"));
+            }
+            if need_gb <= on_card {
+                return (Fit::Medium, format!("Uses most of the graphics card's {vram} GB"));
+            }
+            let in_ram = need_gb - on_card;
+            let shared: (Fit, String) = if in_ram > ram * 0.5 {
                 (Fit::TooBig, "Too big for this PC's memory".into())
+            } else if splits_well {
+                if in_ram <= ram * 0.4 {
+                    (Fit::Medium, "Partly on the graphics card, partly in RAM: runs well".into())
+                } else {
+                    (Fit::High, "Partly on the graphics card, partly in RAM: works, uses a lot of memory".into())
+                }
+            } else {
+                // An ordinary text model shared with the processor: its speed is judged like on the
+                // processor, less harshly when most of it is on the card.
+                let mostly_on_card = on_card / need_gb >= 0.75;
+                match processor_speed(need_gb, false) {
+                    Fit::TooBig if !mostly_on_card => (Fit::TooBig, "Mostly in RAM on this PC: it would be very slow".into()),
+                    Fit::Low if in_ram <= ram * 0.4 => {
+                        (Fit::Medium, "Partly on the graphics card, partly on the processor: fine for a model this size".into())
+                    }
+                    _ if mostly_on_card => (Fit::High, "Mostly on the graphics card, the rest in RAM: works, but slower".into()),
+                    _ => (Fit::High, "Shared between the graphics card and the processor: works, but slowly".into()),
+                }
+            };
+            // The part on the card only helps, so a PC with a small graphics card is never rated
+            // worse than the same PC without one.
+            match on_processor(need_gb, ram, splits_well).0 {
+                alone if alone >= shared.0 => shared,
+                Fit::Low => (Fit::Low, "Shared between the graphics card and RAM: light for this PC".into()),
+                Fit::Medium => (Fit::Medium, "Shared between the graphics card and RAM, using a good part of the memory".into()),
+                alone => (alone, "Shared between the graphics card and RAM: works, but slowly or with most of the memory".into()),
             }
         }
-        Some(_) => {
-            // Integrated GPUs can use up to about half of system RAM.
-            if need_gb <= ram * 0.5 {
-                (Fit::Good, format!("Fits in the memory the built-in GPU can use (~{:.0} GB)", ram * 0.5))
-            } else if need_gb <= ram * 0.7 {
-                (Fit::Tight, "Fits, but leaves little memory for other programs".into())
-            } else {
-                (Fit::TooBig, "Too big for this PC's memory".into())
-            }
-        }
-        None => {
-            if need_gb <= ram * 0.6 {
-                (Fit::Good, format!("Fits in {} GB of RAM", ram))
-            } else if need_gb <= ram * 0.8 {
-                (Fit::Tight, "Fits, but leaves little memory for other programs".into())
-            } else {
-                (Fit::TooBig, "Too big for this PC's memory".into())
-            }
-        }
+        // A built-in GPU shares the PC's memory (it can use about half of it comfortably).
+        Some(_) => match by_ram(need_gb, ram) {
+            Fit::Low => (Fit::Low, format!("Runs comfortably in the memory the built-in GPU uses ({ram} GB PC)")),
+            Fit::Medium => (Fit::Medium, "Uses a good part of this PC's memory".into()),
+            Fit::High => (Fit::High, "Uses most of this PC's memory: close other programs".into()),
+            Fit::TooBig => (Fit::TooBig, "Too big for this PC's memory".into()),
+        },
+        // No usable GPU: everything runs on the processor, where big models are slow.
+        None => on_processor(need_gb, ram, splits_well),
     }
 }
 
@@ -177,19 +280,27 @@ pub enum Role {
 /// The best-scoring built-in model for a role that fits comfortably.
 pub fn recommend(role: Role, hw: &Hardware, build: Option<&Build>) -> Option<String> {
     let gpu = build.is_some_and(|b| b.uses_gpu) && hw.best_gpu().is_some();
-    catalog()
-        .into_iter()
-        .map(|m| {
-            let pair = match role {
-                Role::Chat => [m.gpu_score, m.cpu_score],
-                Role::Coding => m.coding_score.unwrap_or_default(),
-                Role::Vision => m.vision_score.unwrap_or_default(),
-            };
-            (if gpu { pair[0] } else { pair[1] }, m)
-        })
-        .filter(|(score, m)| *score > 0 && fit(m.need_gb, hw, build).0 == Fit::Good)
-        .max_by_key(|(score, _)| *score)
-        .map(|(_, m)| m.id)
+    let scored = catalog().into_iter().filter_map(|m| {
+        let pair = match role {
+            Role::Chat => [m.gpu_score, m.cpu_score],
+            Role::Coding => m.coding_score.unwrap_or_default(),
+            Role::Vision => m.vision_score.unwrap_or_default(),
+        };
+        let score = if gpu { pair[0] } else { pair[1] };
+        (score > 0).then(|| (score, fit(m.need_gb, hw, build, m.moe).0, m.id))
+    });
+    best_quality(scored)
+}
+
+/// The best-quality choice among those that run well (low or medium demand); if none does, the best
+/// one that still works (high demand). Never one that is too big.
+pub fn best_quality<T>(choices: impl Iterator<Item = (u32, Fit, T)>) -> Option<T> {
+    let all: Vec<_> = choices.filter(|(_, f, _)| *f != Fit::TooBig).collect();
+    let comfortable = all.iter().any(|(_, f, _)| f.comfortable());
+    all.into_iter()
+        .filter(|(_, f, _)| !comfortable || f.comfortable())
+        .max_by_key(|(score, _, _)| *score)
+        .map(|(_, _, t)| t)
 }
 
 pub fn file_path(paths: &Paths, id: &str) -> PathBuf {
@@ -372,4 +483,72 @@ async fn download_model_file(
         return Err(anyhow!("the downloaded file is not a usable model ({e:#}); it was deleted"));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hardware::{Gpu, Vendor};
+
+    fn pc(ram: f64, vram: Option<f64>) -> Hardware {
+        let gpus = vram.map(|v| Gpu { name: "g".into(), vendor: Vendor::Nvidia, vram_gb: v, integrated: false });
+        Hardware { cpu_name: "x".into(), cpu_cores: 8, ram_gb: ram, avx2: true, gpus: gpus.into_iter().collect() }
+    }
+
+    #[test]
+    fn built_in_model_ids_are_valid() {
+        // An ID that isn't valid is refused everywhere (download, select, roles).
+        for m in catalog() {
+            assert!(valid_id(&m.id), "{}", m.id);
+        }
+    }
+
+    #[test]
+    fn demand_on_a_graphics_card() {
+        let gpu = crate::engine::find("llama-vulkan");
+        // 12 GB card, 32 GB RAM (e.g. RTX 4070 Super).
+        let hw = pc(32.0, Some(12.0));
+        assert_eq!(fit(7.0, &hw, gpu, false).0, Fit::Low);
+        assert_eq!(fit(11.0, &hw, gpu, false).0, Fit::Medium);
+        // An ordinary model a little too big for the card: works, slower.
+        assert_eq!(fit(14.0, &hw, gpu, false).0, Fit::High);
+        // An ordinary model mostly outside the card: very slow.
+        assert_eq!(fit(17.0, &hw, gpu, false).0, Fit::TooBig);
+        // A mixture-of-experts model split between the card and RAM still runs well.
+        assert_eq!(fit(21.0, &hw, gpu, true).0, Fit::Medium);
+        // Nothing may need more normal memory than the PC can spare.
+        assert_eq!(fit(40.0, &hw, gpu, true).0, Fit::TooBig);
+    }
+
+    #[test]
+    fn a_small_graphics_card_is_never_worse_than_none() {
+        let gpu = crate::engine::find("llama-vulkan");
+        let cpu = crate::engine::find("llama-cpu");
+        for need in [4.0, 7.0, 10.0, 11.0, 14.0] {
+            let with_card = fit(need, &pc(16.0, Some(4.0)), gpu, false).0;
+            let without = fit(need, &pc(16.0, None), cpu, false).0;
+            assert!(with_card <= without, "{need} GB: {with_card:?} with a card, {without:?} without");
+            assert!(memory_fit(need, &pc(16.0, Some(4.0)), gpu) <= memory_fit(need, &pc(16.0, None), cpu), "{need} GB memory");
+        }
+        // Also for mixture-of-experts models (2 GB card, 24 GB RAM, 14 GB model).
+        assert!(fit(14.0, &pc(24.0, Some(2.0)), gpu, true).0 <= fit(14.0, &pc(24.0, None), cpu, true).0);
+        assert_eq!(fit(4.0, &pc(16.0, Some(4.0)), gpu, false).0, Fit::Low);
+        assert_eq!(fit(7.0, &pc(16.0, Some(4.0)), gpu, false).0, Fit::Medium);
+    }
+
+    #[test]
+    fn recommends_quality_the_pc_runs_well() {
+        let gpu = crate::engine::find("llama-vulkan");
+        let cpu = crate::engine::find("llama-cpu");
+        // A capable PC gets a capable model, never one that is too big.
+        assert_eq!(recommend(Role::Chat, &pc(32.0, Some(12.0)), gpu).as_deref(), Some("qwen3-30b-a3b"));
+        assert_eq!(recommend(Role::Chat, &pc(16.0, None), cpu).as_deref(), Some("qwen3-8b"));
+        assert_eq!(recommend(Role::Chat, &pc(8.0, None), cpu).as_deref(), Some("qwen3-4b"));
+        // Comfortable choices win over a better-scoring one that is only "high demand".
+        let picks = [(9, Fit::High, "big"), (5, Fit::Medium, "mid"), (3, Fit::Low, "small"), (10, Fit::TooBig, "huge")];
+        assert_eq!(best_quality(picks.into_iter()), Some("mid"));
+        // With nothing comfortable, the best that still works; never one that is too big.
+        assert_eq!(best_quality([(9, Fit::High, "big"), (10, Fit::TooBig, "huge")].into_iter()), Some("big"));
+        assert_eq!(best_quality([(10, Fit::TooBig, "huge")].into_iter()), None);
+    }
 }

@@ -24,6 +24,9 @@ pub struct ModelInfo {
     /// Some models (Gemma 3, gpt-oss) only look at the last N tokens in most layers.
     pub sliding_window: Option<u32>,
     pub file_bytes: u64,
+    /// A mixture-of-experts model (only a few experts work per word): it stays fast even when
+    /// part of it is kept in normal memory instead of the graphics card.
+    pub experts: bool,
 }
 
 #[derive(Debug)]
@@ -196,6 +199,7 @@ fn parse(meta: HashMap<String, Val>, file_bytes: u64) -> Result<ModelInfo> {
         key_len: num("attention.key_length").unwrap_or(head_dim) as u32,
         value_len: num("attention.value_length").unwrap_or(head_dim) as u32,
         sliding_window: num("attention.sliding_window").map(|w| w as u32).filter(|w| *w > 0),
+        experts: num("expert_count").is_some_and(|n| n > 1),
         n_head_kv,
         n_layer,
         arch,

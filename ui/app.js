@@ -17,6 +17,10 @@ const ui = {
   coding: false,           // the open chat is a coding chat (answered by the coding model)
   modelFilter: "all",      // Setup: show all models, or only those best at one task
   imageMode: false,        // "🎨 Image" is on: the message describes an image to create
+  editSource: null,        // image in this chat chosen with "Edit": { id, name, thumb }
+  keepModel: {},           // model roles: "keep the loaded model" answers, per chat and pair of models
+  asking: false,           // the "switch model?" question is open (sending waits for it)
+  closeSwitch: null,       // closes that question (as dismissed)
   openBuilds: new Set(),   // Setup: engine groups whose "Other builds" list is open
 };
 
@@ -332,29 +336,37 @@ function renderImageSetup() {
 /// One image model in the "Models" list.
 function imageModelItem(m) {
   const ov = ui.overview;
-  const x = m.model, inUse = ov.settings.imageModel === x.id && m.installed;
+  const x = m.model;
+  const roles = m.installed ? roleNames(x.id) : [];
   const task = `image-model:${x.id}`;
   let actions;
   if (m.busy) actions = `<button class="btn small" data-cancel="${task}">Cancel</button>`;
   else if (m.installed) actions = `<button class="btn small danger" data-delete-image="${esc(x.id)}">Delete</button>`;
   else actions = `<button class="btn small primary" data-download-image="${esc(x.id)}">${m.partialBytes ? "Resume" : "Download"} · ${m.downloadGb} GB</button>`;
   return modelCard({
-    tasks: ["image"], fit: m.fit, fitNote: m.fitNote, name: x.name, notes: x.notes,
-    badges: [x.id === ov.recommendedImage ? `<span class="badge rec">Recommended</span>` : ""],
-    status: inUse ? "Used for: Creating images" : m.installed ? "Downloaded" : "",
-    used: inUse,
-    facts: [`Needs ~${m.needGb} GB while creating`, m.partialBytes && !m.busy ? `${gb(m.partialBytes)} already downloaded` : ""],
+    tasks: x.edits ? ["image", "editing"] : ["image"], fit: m.fit, fitNote: m.fitNote, name: x.name, notes: x.notes,
+    badges: [
+      x.id === ov.recommendedImage ? `<span class="badge rec">Recommended</span>` : "",
+      x.id === ov.recommendedEditing ? `<span class="badge rec">Recommended for editing</span>` : "",
+    ],
+    status: roles.length ? "Used for: " + roles.join(" · ") : m.installed ? "Downloaded" : "",
+    used: roles.length > 0,
+    facts: [m.editNeedGb ? `Needs ~${m.needGb} GB to create, ~${m.editNeedGb} GB to edit` : `Needs ~${m.needGb} GB while working`, x.edits ? "" : "Can only create images, not edit them", m.partialBytes && !m.busy ? `${gb(m.partialBytes)} already downloaded` : ""],
     license: x.license ? `<a href="${esc(x.licenseUrl)}">${esc(x.license)}</a>` : "",
     actions, progress: m.busy ? progressBar(task) : "",
   });
 }
+
+/// How demanding a model is on this PC (models.rs `Fit`).
+const DEMAND = { low: "Low demand", medium: "Medium demand", high: "High demand", tooBig: "Not recommended" };
+const comfortable = (fit) => fit === "low" || fit === "medium";
 
 /// A model card in Setup → Models: coloured by what the model is best at, the same way as the
 /// engine panels and the task tiles.
 function modelCard(c) {
   const main = c.tasks[0] || "none";
   const tags = TASKS.filter((k) => c.tasks.includes(k.key)).map((k) => `<span class="task-tag ${k.key}" title="${esc(k.tip)}">${esc(k.label)}</span>`).join("");
-  const facts = [...c.facts, `<span class="fit-note"><span class="fit ${c.fit}"></span>${esc(c.fitNote)}</span>`].filter(Boolean);
+  const facts = [...c.facts, `<span class="fit-note" title="How demanding this model is on this PC"><span class="fit ${c.fit}"></span><span class="demand ${c.fit}">${DEMAND[c.fit] || ""}</span> ${esc(c.fitNote)}</span>`].filter(Boolean);
   return `<div class="mcard task-${main} ${c.used ? "used" : ""}">
     <div class="mcard-name">${esc(c.name)}</div>
     <div class="mcard-tags">${tags}${c.badges.join("")}</div>
@@ -397,7 +409,8 @@ function renderModelList() {
       actions, progress: m.busy ? progressBar(task) : "",
     });
   }).join("");
-  const images = ["all", "image"].includes(ui.modelFilter) ? ov.imageModels.map(imageModelItem).join("") : "";
+  const images = ["all", "image", "editing"].includes(ui.modelFilter)
+    ? ov.imageModels.filter((m) => ui.modelFilter !== "editing" || m.model.edits).map(imageModelItem).join("") : "";
   $("#models").innerHTML = text + images
     ? `<div class="mcards">${text}${images}</div>`
     : `<p class="muted small">No models for this task yet.</p>`;
@@ -411,6 +424,7 @@ const TASKS = [
   { key: "coding", label: "Coding", tip: "Writing, explaining and fixing code" },
   { key: "vision", label: "Reading images", tip: "Photos, screenshots, scanned pages, charts" },
   { key: "image", label: "Creating images", tip: "Pictures from a description, with 🎨 Image on (uses the image engine)" },
+  { key: "editing", label: "Editing images", tip: "Changing a picture you give it, with 🎨 Image on (uses the image engine). Not every image model can." },
 ];
 function bestAt(x) {
   if (x.image) return ["image"];
@@ -426,7 +440,9 @@ const ROLES = [
   { key: "coding", label: "Coding", icon: "⌨️", setting: "codingModel", rec: "recommendedCoding", help: "Chats with </> Code on" },
   { key: "vision", label: "Reading images", icon: "🖼️", setting: "visionModel", rec: "recommendedVision", help: "Chats with images or screenshots" },
   { key: "image", label: "Creating images", icon: "🎨", setting: "imageModel", rec: "recommendedImage", help: "Messages with 🎨 Image on" },
+  { key: "editing", label: "Editing images", icon: "✏️", setting: "editModel", rec: "recommendedEditing", help: "🎨 Image on, with a picture to change" },
 ];
+const isImageRole = (key) => key === "image" || key === "editing";
 
 const modelName = (id) => [...ui.overview.models, ...ui.overview.imageModels].find((m) => m.model.id === id)?.model.name || id;
 const canSee = (id) => !!ui.overview.models.find((m) => m.model.id === id)?.vision;
@@ -436,6 +452,7 @@ function roleModel(role) {
   const s = ui.overview.settings;
   const own = s[role.setting];
   if (own || role.key === "chat" || role.key === "image") return own || null;
+  if (role.key === "editing") return ui.overview.editingModel || null;
   if (role.key === "vision") return s.model && canSee(s.model) ? s.model : null;
   return s.model || null;
 }
@@ -448,21 +465,27 @@ function renderRoles() {
   const ov = ui.overview;
   const installed = ov.models.filter((m) => m.installed);
   const intro = `<p class="muted small">Lychnos uses the right model for each chat. Usually only one fits in memory, so when a chat
-    needs a different model Lychnos loads it first, which takes a few seconds to a minute.</p>`;
+    needs a different model Lychnos loads it first, which takes a few seconds to a minute. When the model already loaded could
+    answer too, Lychnos asks whether to switch.</p>`;
   if (!installed.length) { $("#roles").innerHTML = intro + `<p class="muted small"><b>Download a model in “Models” below first.</b></p>`; return; }
   const tiles = ROLES.map((r) => {
     const current = ov.settings[r.setting] || "";
-    const choices = r.key === "image" ? ov.imageModels.filter((m) => m.installed) : installed.filter((m) => r.key !== "vision" || m.vision);
+    const choices = r.key === "image" ? ov.imageModels.filter((m) => m.installed)
+      : r.key === "editing" ? ov.imageModels.filter((m) => m.installed && m.model.edits)
+      : installed.filter((m) => r.key !== "vision" || m.vision);
     const chatSees = ov.settings.model && canSee(ov.settings.model);
-    const same = r.key === "chat" ? "" : r.key === "image" ? (current ? "" : `<option value="">${choices.length ? "Choose…" : "None yet: download one in “Models” below"}</option>`) : `<option value="">Same as chat model${r.key === "vision" && !chatSees ? " (it can't see images)" : ""}</option>`;
+    const same = r.key === "chat" ? ""
+      : r.key === "image" ? (current ? "" : `<option value="">${choices.length ? "Choose…" : "None yet: download one in “Models” below"}</option>`)
+      : r.key === "editing" ? `<option value="">${ov.editingModel ? `Automatic (${esc(modelName(ov.editingModel))})` : "None yet: download one that can edit in “Models” below"}</option>`
+      : `<option value="">Same as chat model${r.key === "vision" && !chatSees ? " (it can't see images)" : ""}</option>`;
     const opts = same + choices.map((m) => `<option value="${esc(m.model.id)}" ${m.model.id === current ? "selected" : ""}>${esc(m.model.name)}</option>`).join("");
     const recId = ov[r.rec];
     let rec = `<span class="muted">${roleModel(r) ? "✓ Best choice for this PC" : ""}</span>`;
     if (recId && recId !== roleModel(r)) {
-      const rm = (r.key === "image" ? ov.imageModels : ov.models).find((m) => m.model.id === recId);
+      const rm = (isImageRole(r.key) ? ov.imageModels : ov.models).find((m) => m.model.id === recId);
       const ready = rm && rm.installed && (r.key !== "vision" || rm.vision);
-      const size = !rm ? 0 : r.key === "image" ? rm.downloadGb : Math.round((rm.model.downloadGb + (r.key === "vision" && rm.model.mmproj ? rm.model.mmproj.downloadGb : 0)) * 10) / 10;
-      const dl = r.key === "image" ? "data-download-image" : "data-download-model";
+      const size = !rm ? 0 : isImageRole(r.key) ? rm.downloadGb : Math.round((rm.model.downloadGb + (r.key === "vision" && rm.model.mmproj ? rm.model.mmproj.downloadGb : 0)) * 10) / 10;
+      const dl = isImageRole(r.key) ? "data-download-image" : "data-download-model";
       rec = `<span>Best for this PC: <b>${esc(modelName(recId))}</b></span>`
         + (ready ? `<button class="btn small" data-role="${r.key}" data-role-model="${esc(recId)}">Use</button>`
           : rm && !rm.busy ? `<button class="btn small" ${dl}="${esc(recId)}">Download · ${size} GB</button>` : "");
@@ -512,14 +535,14 @@ $("#view-setup").addEventListener("click", async (e) => {
       await call("remove_engine", { id: d.removeEngine });
     if (d.downloadModel) {
       const m = ui.overview.models.find((x) => x.model.id === d.downloadModel);
-      if (m.fit === "tooBig" && !(await confirmBox(`${m.model.name} is probably too big for this PC (${m.fitNote}). Download anyway?`, "Download"))) return;
+      if (m.fit === "tooBig" && !(await confirmBox(`${m.model.name} is not recommended for this PC (${m.fitNote}). Download anyway?`, "Download"))) return;
       await downloadModel(m.model.id, m.model.name);
     }
     if (d.useModel) await call("select_model", { id: d.useModel });
     if (d.roleModel) await setRole(d.role, d.roleModel);
     if (d.downloadImage) {
       const m = ui.overview.imageModels.find((x) => x.model.id === d.downloadImage);
-      if (m.fit === "tooBig" && !(await confirmBox(`${m.model.name} is probably too big for this PC (${m.fitNote}). Download anyway?`, "Download"))) return;
+      if (m.fit === "tooBig" && !(await confirmBox(`${m.model.name} is not recommended for this PC (${m.fitNote}). Download anyway?`, "Download"))) return;
       const p = invoke("download_image_model", { id: m.model.id });
       setTimeout(refresh, 300);
       await p.then(() => toast(`${m.model.name} downloaded and verified.`)).catch((err) => { if (String(err) !== "Cancelled") toast(String(err), true); });
@@ -592,7 +615,7 @@ function renderHfResults(r) {
     return `<div class="item ${f.path === r.preselect ? "preselect" : ""}">
       <div class="name"><span class="fit ${f.fit}" title="${esc(f.fitNote)}"></span>${esc(f.quant)} ${badges}</div>
       <div class="actions">${action}</div>
-      <div class="desc">${esc(f.path)} · needs ~${f.needGb} GB · ${esc(f.fitNote)}</div></div>`;
+      <div class="desc">${esc(f.path)} · needs ~${f.needGb} GB · <span class="demand ${f.fit}">${DEMAND[f.fit] || ""}</span> ${esc(f.fitNote)}</div></div>`;
   }).join("");
   $("#hf-results").innerHTML = head + rows;
   const pre = $("#hf-results .preselect");
@@ -601,7 +624,7 @@ function renderHfResults(r) {
 
 async function addFromHuggingFace(repo, path, button) {
   if (button.dataset.hfFit === "tooBig" &&
-      !(await confirmBox("This file is probably too big for this PC's memory. Add and download it anyway?", "Add"))) return;
+      !(await confirmBox("This file is not recommended for this PC: too big for its memory, or very slow. Add and download it anyway?", "Add"))) return;
   button.disabled = true;
   const id = await call("add_custom_model", { repo, path });
   $("#hf-results").innerHTML = "";
@@ -669,7 +692,7 @@ $("#folders").addEventListener("click", async (e) => {
 const kLabel = (n) => `${Math.round(n / 1024)}K`;
 
 /// Context sizes with their memory estimate for the selected model. Sizes this PC can't
-/// handle are disabled; tight ones are marked. The engine double-checks free memory at start.
+/// handle are disabled; demanding ones are marked. The engine double-checks free memory at start.
 async function renderContextOptions() {
   const sel = $("#pref-ctx");
   let c;
@@ -681,7 +704,7 @@ async function renderContextOptions() {
     return;
   }
   const opt = (o) => {
-    const tag = o.fit === "tooBig" ? " — too big for this PC" : o.fit === "tight" ? " — ⚠ tight" : "";
+    const tag = o.fit === "tooBig" ? " — too big for this PC" : o.fit === "high" ? " — ⚠ uses a lot of memory, or slower" : "";
     return `<option value="${o.value}" ${o.fit === "tooBig" ? "disabled" : ""}>${kLabel(o.value)} · ~${o.needGb} GB${tag}</option>`;
   };
   sel.innerHTML = `<option value="0">Auto (recommended) — ${kLabel(c.auto)} for this PC</option>` + c.options.map(opt).join("");
@@ -827,8 +850,13 @@ async function showChat(id) {
   ui.chatId = id;
   ui.chat = id ? await call("get_chat", { id }) : null;
   ui.coding = !!ui.chat?.coding;
+  ui.editSource = null;
+  ui.closeSwitch?.(); // a switch question belongs to the chat it was asked in
+  // So does an answer given in a new chat that was never sent.
+  for (const k of Object.keys(ui.keepModel)) if (k.startsWith("new|")) delete ui.keepModel[k];
   renderCodeToggle();
-  renderMessages();
+  renderPending();
+  renderMessages(true);
   document.querySelectorAll(".chat-item").forEach((el) => el.classList.toggle("active", el.dataset.id === id));
   $("#input").focus();
 }
@@ -876,11 +904,35 @@ function createdImagesEl(list, chatId) {
     const img = document.createElement("img");
     img.alt = a.name;
     img.title = "Click to open (you can save or print it from there)";
+    holdSize(img, a.id);
     if (chatId) invoke("created_image", { chatId, id: a.id }).then((u) => { if (u.startsWith("data:image/png;base64,")) img.src = u; }).catch(() => {});
     img.onclick = () => call("open_attachment", { chatId, id: a.id }).catch(() => {});
-    box.appendChild(img);
+    box.appendChild(withEditButton(img, chatId, a));
   }
   return box;
+}
+
+/// An image in the chat with an "Edit" button: the next 🎨 Image message changes this picture.
+function withEditButton(img, chatId, a) {
+  const wrap = document.createElement("div");
+  wrap.className = "img-wrap";
+  const b = document.createElement("button");
+  b.type = "button";
+  b.className = "edit-btn";
+  b.textContent = "✏️ Edit";
+  b.title = "Change this picture: describe the change in your next message";
+  b.onclick = (e) => { e.stopPropagation(); startEdit(chatId, a, img.src); };
+  wrap.append(img, b);
+  return wrap;
+}
+
+function startEdit(chatId, a, thumb) {
+  if (ui.generating || !chatId || chatId !== ui.chatId) return;
+  if (!imageReady()) return;
+  ui.editSource = { id: a.id, name: a.name, thumb };
+  if (!ui.imageMode) { ui.imageMode = true; renderImageToggle(); }
+  renderPending();
+  $("#input").focus();
 }
 
 function attInfo(a) {
@@ -898,9 +950,10 @@ function attachmentsEl(list, chatId) {
     if (a.kind === "image") {
       const img = document.createElement("img");
       img.alt = a.name;
+      holdSize(img, a.id);
       if (a.thumb) img.src = a.thumb;
       else if (chatId) invoke("attachment_thumb", { chatId, id: a.id }).then((u) => { if (u.startsWith("data:image/png;base64,")) img.src = u; }).catch(() => {});
-      el.appendChild(img);
+      el.appendChild(chatId ? withEditButton(img, chatId, a) : img);
     } else {
       el.append("📄 ");
       const n = document.createElement("span");
@@ -921,16 +974,38 @@ function attachmentsEl(list, chatId) {
 
 function renderPending() {
   const box = $("#pending");
-  const any = ui.pending.length + ui.reading > 0;
+  const any = ui.pending.length + ui.reading > 0 || !!ui.editSource;
   box.classList.toggle("hidden", !any);
-  $("#pending-note").classList.toggle("hidden", !any);
+  $("#pending-note").classList.toggle("hidden", ui.pending.length + ui.reading === 0);
   const placeholders = Array.from({ length: ui.reading }, () => {
     const el = document.createElement("div");
     el.className = "att reading";
     el.textContent = "⏳ Reading…";
     return el;
   });
-  box.replaceChildren(...ui.pending.map((a) => {
+  const editing = [];
+  if (ui.editSource) {
+    const el = document.createElement("div");
+    el.className = "att editing";
+    el.title = "The picture your message will change (🎨 Image)";
+    if (ui.editSource.thumb && ui.editSource.thumb.startsWith("data:image/png;base64,")) {
+      const img = document.createElement("img");
+      img.src = ui.editSource.thumb;
+      img.alt = ui.editSource.name;
+      el.appendChild(img);
+    }
+    const n = document.createElement("span");
+    n.className = "att-name";
+    n.textContent = `Editing: ${ui.editSource.name}`;
+    const x = document.createElement("button");
+    x.type = "button";
+    x.textContent = "✕";
+    x.title = "Don't edit this picture";
+    x.onclick = () => { ui.editSource = null; renderPending(); renderImageToggle(); };
+    el.append(n, x);
+    editing.push(el);
+  }
+  box.replaceChildren(...editing, ...ui.pending.map((a) => {
     const el = document.createElement("div");
     el.className = "att";
     if (a.kind === "image" && a.thumb && a.thumb.startsWith("data:image/png;base64,")) {
@@ -957,7 +1032,8 @@ function renderPending() {
     return el;
   }), ...placeholders);
   const images = ui.pending.some((a) => a.kind === "image");
-  if (images && ui.status.phase === "ready" && !ui.status.vision)
+  renderImageToggle(); // the hint in the message box (create or edit)
+  if (images && !ui.imageMode && ui.status.phase === "ready" && !ui.status.vision)
     toast("The current model can't see images. In Setup, under “Models for each task”, choose one for “Reading images”.", true);
 }
 
@@ -1047,16 +1123,70 @@ const openLink = async (e) => {
 document.addEventListener("click", openLink);
 document.addEventListener("auxclick", openLink);
 
-function renderMessages() {
+// Scrolling: the chat follows new text only while the reader is at the bottom ("stuck"). Anywhere
+// else their place is kept, whatever arrives or re-renders (answers, images loading, switching
+// notes), and a ↓ button takes them to the latest message.
+const scroller = { stick: true };
+const nearBottom = (box) => box.scrollHeight - box.scrollTop - box.clientHeight < 60;
+const toBottom = () => { const box = $("#messages"); box.scrollTop = box.scrollHeight; };
+// Content that grows after it is shown (streamed text, images decoding) keeps a stuck reader at the bottom.
+const grow = new ResizeObserver(() => {
+  if (scroller.stick) toBottom();
+  else $("#to-bottom").classList.toggle("hidden", nearBottom($("#messages")));
+});
+// Opening "Thought process" or a list of sources is the reader looking at that part: the view stays
+// there instead of following to the bottom.
+$("#messages").addEventListener("click", (e) => { if (e.target.closest("summary")) scroller.stick = false; });
+// Pictures arrive a moment after their message is shown. Their size on screen is remembered, so a
+// message shown again takes its final height at once and the reader's place is kept.
+const imgSizes = new Map();
+function holdSize(img, id) {
+  const s = imgSizes.get(id);
+  if (s) { img.style.width = s[0] + "px"; img.style.height = s[1] + "px"; }
+  img.addEventListener("load", () => {
+    img.style.width = img.style.height = "";
+    if (img.offsetWidth) imgSizes.set(id, [img.offsetWidth, img.offsetHeight]);
+  });
+}
+// Only the reader moving up stops following: content growing (and the browser keeping the view steady
+// while it does) also fires scroll events, which must not.
+let lastTop = 0;
+$("#messages").addEventListener("scroll", () => {
   const box = $("#messages");
+  if (nearBottom(box)) scroller.stick = true;
+  else if (box.scrollTop < lastTop - 1) scroller.stick = false;
+  lastTop = box.scrollTop;
+  $("#to-bottom").classList.toggle("hidden", scroller.stick || nearBottom(box));
+}, { passive: true });
+$("#to-bottom").onclick = () => {
+  scroller.stick = true;
+  $("#to-bottom").classList.add("hidden");
+  $("#messages").scrollTo({ top: $("#messages").scrollHeight, behavior: "smooth" });
+};
+/// Shows a message element and keeps the reader's place as it changes size.
+function watchSize(el) { grow.observe(el); }
+
+/// `latest`: go to the newest message (another chat opened, or the user just sent something).
+function renderMessages(latest = false) {
+  const box = $("#messages");
+  if (latest) scroller.stick = true;
+  const keep = box.scrollTop;
+  grow.disconnect();
+  grow.observe(box); // the chat area itself changing size (window, message box) keeps the place too
   box.innerHTML = "";
   if (!ui.chat || !ui.chat.messages.length) {
     box.innerHTML = `<div class="welcome-chat"><div><div class="logo big"></div><h2>How can I help?</h2>
       <p>Everything you write stays on this PC.</p></div></div>`;
+    $("#to-bottom").classList.add("hidden");
     return;
   }
-  ui.chat.messages.forEach((m) => box.appendChild(messageEl({ ...m, chatId: ui.chatId })));
-  box.scrollTop = box.scrollHeight;
+  ui.chat.messages.forEach((m) => {
+    const el = messageEl({ ...m, chatId: ui.chatId });
+    box.appendChild(el);
+    watchSize(el);
+  });
+  if (scroller.stick) toBottom(); else box.scrollTop = keep;
+  $("#to-bottom").classList.toggle("hidden", scroller.stick);
 }
 
 // Composer
@@ -1070,11 +1200,29 @@ input.addEventListener("keydown", (e) => {
 $("#composer").onsubmit = async (e) => {
   e.preventDefault();
   if (ui.generating) { invoke("stop_generation"); return; }
+  if (ui.asking) return; // the switch question is open
   const text = input.value.trim();
   const files = ui.pending;
+  if (ui.reading) { toast("Wait a moment: an attached file is still being read."); return; }
   if (ui.imageMode) { if (text) createImage(text); return; }
   if ((!text && !files.length) || ui.status.phase !== "ready") return;
-  if (ui.reading) { toast("Wait a moment: an attached file is still being read."); return; }
+  // Model roles: another model is set for this message, but the loaded one could answer too. Ask.
+  const askedIn = ui.chatId;
+  ui.asking = true;
+  // The question is about this message: it can't be changed until it is answered.
+  const locked = [$(".composer-tools"), $("#pending")];
+  input.readOnly = true;
+  locked.forEach((el) => { el.inert = true; });
+  let keepLoaded;
+  try { keepLoaded = await askSwitch(files); }
+  finally {
+    ui.asking = false;
+    input.readOnly = false;
+    locked.forEach((el) => { el.inert = false; });
+  }
+  // Dismissed, or another chat was opened meanwhile: nothing is sent (the message stays in the box).
+  if (keepLoaded === null || ui.chatId !== askedIn) return;
+  if (ui.pending !== files) { toast("The attached files changed. Send the message again."); return; }
   input.value = "";
   autosize();
   ui.pending = [];
@@ -1083,7 +1231,7 @@ $("#composer").onsubmit = async (e) => {
   if (!ui.chat) ui.chat = { id: null, title: "", messages: [] };
   const sentMsg = { role: "user", content: text, attachments: files };
   ui.chat.messages.push(sentMsg);
-  renderMessages();
+  renderMessages(true);
   let started = false;
 
   // Live assistant message
@@ -1092,17 +1240,17 @@ $("#composer").onsubmit = async (e) => {
   const el = messageEl(live);
   el.querySelector(".bubble").classList.add("typing");
   box.appendChild(el);
-  box.scrollTop = box.scrollHeight;
+  watchSize(el);
+  if (scroller.stick) toBottom();
 
   let frame = null;
   const paint = () => {
     frame = null;
-    const atBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 80;
     const fresh = messageEl(live);
     if (live.reasoning && !live.content) fresh.querySelector("details")?.setAttribute("open", "");
     fresh.querySelector(".bubble").classList.add("typing");
     el.replaceChildren(...fresh.childNodes);
-    if (atBottom) box.scrollTop = box.scrollHeight;
+    if (scroller.stick) toBottom();
   };
 
   const channel = new Channel();
@@ -1133,7 +1281,11 @@ $("#composer").onsubmit = async (e) => {
 
   setGenerating(true);
   try {
-    const id = await invoke("send_message", { chatId: ui.chatId, text, attachments: files.map((f) => f.id), coding: ui.coding, onEvent: channel });
+    const id = await invoke("send_message", { chatId: ui.chatId, text, attachments: files.map((f) => f.id), coding: ui.coding, keepLoaded, onEvent: channel });
+    if (!askedIn) {
+      // A new chat got its id: the switch answer given for it still applies.
+      for (const k of Object.keys(ui.keepModel)) if (k.startsWith("new|")) { ui.keepModel[id + k.slice(3)] = ui.keepModel[k]; delete ui.keepModel[k]; }
+    }
     ui.chatId = id;
     ui.chat = await invoke("get_chat", { id });
     renderMessages();
@@ -1156,6 +1308,36 @@ $("#composer").onsubmit = async (e) => {
   }
 };
 
+/// Model roles: when the loaded model could answer but another one is set for this kind of message,
+/// asks whether to switch (loading takes a moment). The answer is remembered for this chat. Returns
+/// true to keep the loaded model, false to switch (or when there is nothing to ask), null if the
+/// question was dismissed.
+async function askSwitch(files) {
+  const chat = ui.chatId;
+  let offer = null;
+  try { offer = await invoke("switch_offer", { chatId: chat, attachments: files.map((f) => f.id), coding: ui.coding }); }
+  catch { return false; }
+  if (ui.chatId !== chat) return null; // another chat was opened meanwhile
+  if (!offer) return false;
+  const key = `${chat || "new"}|${offer.loaded}|${offer.wanted}`;
+  if (key in ui.keepModel) return ui.keepModel[key];
+  const keep = await new Promise((resolve) => {
+    const bar = $("#switch-ask");
+    bar.querySelector(".text").textContent =
+      `${offer.loaded} is loaded and can answer this. ${offer.wanted} is set ${offer.reason.replace(/^\(|\)$/g, "").replace(/^the /, "as the ")} and may answer better, but loading it takes a few seconds to a minute.`;
+    $("#switch-yes").textContent = `Switch to ${offer.wanted}`;
+    $("#switch-no").textContent = `Keep ${offer.loaded}`;
+    bar.classList.remove("hidden");
+    const done = (v) => { bar.classList.add("hidden"); $("#switch-yes").onclick = $("#switch-no").onclick = $("#switch-close").onclick = null; ui.closeSwitch = null; resolve(v); };
+    ui.closeSwitch = () => done(null);
+    $("#switch-yes").onclick = () => done(false);
+    $("#switch-no").onclick = () => done(true);
+    $("#switch-close").onclick = () => done(null);
+  });
+  if (keep !== null) ui.keepModel[key] = keep;
+  return keep;
+}
+
 // ------------------------------------------------------------------ creating images
 
 function renderImageToggle() {
@@ -1163,26 +1345,38 @@ function renderImageToggle() {
   b.classList.toggle("on", ui.imageMode);
   b.setAttribute("aria-pressed", ui.imageMode);
   b.title = ui.imageMode
-    ? "Creating an image: your message is the description of the picture. Click to go back to chatting."
-    : "Create an image: your message is the description of the picture. Click to turn on.";
-  $("#image-shape").classList.toggle("hidden", !ui.imageMode);
-  $("#input").placeholder = ui.imageMode
+    ? "Creating an image: your message is the description of the picture. To edit a picture instead, attach it or use ✏️ Edit on one in the chat. Click to go back to chatting."
+    : "Create or edit an image: your message is the description of the picture (or of the change). Click to turn on.";
+  const editing = ui.editSource || ui.pending.some((a) => a.kind === "image");
+  // An edit keeps the shape of the picture being changed, so there is no shape to choose.
+  $("#image-shape").classList.toggle("hidden", !ui.imageMode || !!editing);
+  $("#input").placeholder = ui.imageMode && editing
+    ? "Describe the change, e.g. “make the sky a sunset”, “remove the person on the left”…"
+    : ui.imageMode
     ? "Describe the image to create, e.g. “a lighthouse at dusk, watercolour”…"
     : "Ask Lychnos…  (Enter to send, Shift+Enter for a new line)";
   renderLock();
 }
 
+/// The image engine and an image model are set up (otherwise says what to do).
+function imageReady() {
+  const s = ui.overview?.settings;
+  if (s && (!s.imageEngine || !s.imageModel)) {
+    toast("To create or edit images, first install the image engine (Setup → “AI engines”) and an image model (Setup → “Models”).", true);
+    return false;
+  }
+  return true;
+}
+
 $("#image-toggle").onclick = async () => {
   if (ui.generating) return;
   const s = ui.overview?.settings;
-  if (!ui.imageMode && s && (!s.imageEngine || !s.imageModel)) {
-    toast("To create images, first install the image engine (Setup → “AI engines”) and an image model (Setup → “Models”).", true);
-    return;
-  }
+  if (!ui.imageMode && !imageReady()) return;
   ui.imageMode = !ui.imageMode;
+  if (!ui.imageMode && ui.editSource) { ui.editSource = null; renderPending(); }
   renderImageToggle();
   const chosen = ui.imageMode && ui.overview.imageModels.find((m) => m.model.id === s.imageModel);
-  if (chosen && chosen.fit !== "good")
+  if (chosen && !comfortable(chosen.fit))
     toast(`${chosen.model.name} needs about ${chosen.needGb} GB while it works, which is a lot for this PC (${chosen.fitNote}). Lychnos checks the free memory before each image, and may make it smaller or refuse.`, chosen.fit === "tooBig");
   // Back to chatting: load the chat model again if it was unloaded for an image.
   if (!ui.imageMode && ui.status.phase === "stopped" && s?.model) invoke("start_engine").catch(() => {});
@@ -1190,13 +1384,25 @@ $("#image-toggle").onclick = async () => {
 };
 
 async function createImage(text) {
-  if (ui.pending.length) { toast("Attachments can't be used to create an image: remove them, or turn off 🎨 Image.", true); return; }
+  // Editing: one picture attached now, or one chosen with "Edit".
+  const files = ui.pending;
+  if (files.length && (files.length > 1 || files[0].kind !== "image" || ui.editSource)) {
+    toast("To edit, attach one picture (or use ✏️ Edit on an image in the chat). Other attachments can't be used with 🎨 Image.", true);
+    return;
+  }
+  const source = files[0] || null;
+  const edit = ui.editSource;
+  if ((source || edit) && !canEditNow()) return;
   input.value = "";
   autosize();
+  ui.pending = [];
+  ui.editSource = null;
+  renderPending();
   if (!ui.chat) ui.chat = { id: null, title: "", messages: [] };
-  const sentMsg = { role: "user", content: text, attachments: [] };
+  const shown = source ? [source] : edit ? [{ id: edit.id, name: edit.name, kind: "image", thumb: edit.thumb }] : [];
+  const sentMsg = { role: "user", content: text, attachments: shown };
   ui.chat.messages.push(sentMsg);
-  renderMessages();
+  renderMessages(true);
   let started = false;
   const box = $("#messages");
   const el = messageEl({ role: "assistant", content: "" });
@@ -1218,7 +1424,8 @@ async function createImage(text) {
   };
   show("Starting…", null);
   box.appendChild(el);
-  box.scrollTop = box.scrollHeight;
+  watchSize(el);
+  if (scroller.stick) toBottom();
   const channel = new Channel();
   channel.onmessage = (ev) => {
     if (ev.kind === "started") {
@@ -1229,7 +1436,10 @@ async function createImage(text) {
   };
   setGenerating(true);
   try {
-    const id = await invoke("create_image", { chatId: ui.chatId, prompt: text, shape: $("#image-shape").value, onEvent: channel });
+    const id = await invoke("create_image", {
+      chatId: ui.chatId, prompt: text, shape: $("#image-shape").value,
+      source: source ? source.id : null, editImage: edit ? edit.id : null, onEvent: channel,
+    });
     ui.chatId = id;
     ui.chat = await invoke("get_chat", { id });
     renderMessages();
@@ -1241,6 +1451,10 @@ async function createImage(text) {
       renderMessages();
       input.value = text;
       autosize();
+      // Give the picture back, so nothing is lost.
+      if (source) ui.pending = [source];
+      ui.editSource = edit;
+      renderPending();
     } else if (ui.chatId) {
       // The chat now holds Lychnos's answer saying it couldn't make the image.
       ui.chat = await invoke("get_chat", { id: ui.chatId }).catch(() => ui.chat);
@@ -1250,6 +1464,15 @@ async function createImage(text) {
     setGenerating(false);
     loadChats();
   }
+}
+
+/// An image model that can edit is set up (Setup → "Models for each task" → "Editing images").
+function canEditNow() {
+  const s = ui.overview?.settings;
+  if (!s || ui.overview.editingModel) return true;
+  const name = ui.overview.imageModels.find((x) => x.model.id === s.imageModel)?.model.name || "The image model";
+  toast(`${name} can only create images, not edit them. In Setup → “Models”, download an image model that can edit (filter “Editing images”).`, true);
+  return false;
 }
 
 // ------------------------------------------------------------------ coding chats
@@ -1274,6 +1497,19 @@ $("#code-toggle").onclick = async () => {
   if (ui.coding && s && !s.codingModel) toast("Coding chat on. Tip: choose a model for coding in Setup; until then the chat model answers.");
   $("#input").focus();
 };
+
+// ------------------------------------------------------------------ help for the message bar
+
+function showHelp(on) {
+  $("#composer-help").classList.toggle("hidden", !on);
+  $("#help-toggle").classList.toggle("on", on);
+  $("#help-toggle").setAttribute("aria-expanded", on);
+}
+$("#help-toggle").onclick = (e) => { e.stopPropagation(); showHelp($("#composer-help").classList.contains("hidden")); };
+document.addEventListener("click", (e) => {
+  if (e.target.closest("[data-close-help]") || (!e.target.closest("#composer-help") && !$("#composer-help").classList.contains("hidden"))) showHelp(false);
+});
+document.addEventListener("keydown", (e) => { if (e.key === "Escape") showHelp(false); });
 
 // ------------------------------------------------------------------ web search
 

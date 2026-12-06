@@ -63,8 +63,19 @@ pub fn auto_ctx(info: &ModelInfo, hw: &Hardware, build: Option<&Build>) -> u32 {
         .copied()
         .filter(|c| *c <= AUTO_MAX.min(max_ctx(info)))
         .rev()
-        .find(|c| models::fit(need_gb(info, *c), hw, build).0 == Fit::Good)
+        .find(|c| fit_at(info, *c, hw, build).comfortable())
         .unwrap_or(MIN_CTX)
+}
+
+/// How demanding a context size is: by memory only (the model's speed was judged when it was
+/// chosen). One more rule: an ordinary model that fits in the graphics card should stay there, so a
+/// size that pushes part of it into normal memory (much slower) is never a comfortable one.
+fn fit_at(info: &ModelInfo, ctx: u32, hw: &Hardware, build: Option<&Build>) -> Fit {
+    let need = need_gb(info, ctx);
+    let memory = models::memory_fit(need, hw, build);
+    let leaves_the_card =
+        !info.experts && models::card_holds(need_gb(info, MIN_CTX), hw, build) && !models::card_holds(need, hw, build);
+    if leaves_the_card { memory.max(Fit::High) } else { memory }
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -83,7 +94,7 @@ pub fn options(info: &ModelInfo, hw: &Hardware, build: Option<&Build>) -> Vec<Ct
         .filter(|c| *c <= max_ctx(info))
         .map(|c| {
             let need = need_gb(info, c);
-            CtxOption { value: c, need_gb: (need * 10.0).round() / 10.0, fit: models::fit(need, hw, build).0 }
+            CtxOption { value: c, need_gb: (need * 10.0).round() / 10.0, fit: fit_at(info, c, hw, build) }
         })
         .collect()
 }
@@ -152,6 +163,7 @@ mod tests {
             value_len: 128,
             sliding_window: None,
             file_bytes: (18.6 * GB) as u64,
+            experts: true,
         }
     }
 
@@ -180,8 +192,37 @@ mod tests {
     fn auto_picks_largest_comfortable_size() {
         let cpu = pc(64.0, None);
         assert_eq!(auto_ctx(&qwen30b(), &cpu, None), 32768);
-        let small = pc(32.0, None); // 60% of 32 GB = 19.2 GB: only just fits the model itself
+        let small = pc(32.0, None); // more than half of 32 GB for the model itself: no room for a big context
         assert!(auto_ctx(&qwen30b(), &small, None) <= 8192);
+    }
+
+    /// An ordinary (not mixture-of-experts) model of about 9 GB, like Qwen3 14B.
+    fn dense14b() -> ModelInfo {
+        ModelInfo { arch: "qwen3".into(), file_bytes: (9.0 * GB) as u64, experts: false, n_ctx_train: 40960, ..qwen30b() }
+    }
+
+    #[test]
+    fn context_is_judged_by_memory_not_by_the_models_speed() {
+        // On the processor a model this size is slow ("high demand"), but there is plenty of memory:
+        // that must not shrink the context or grey out sizes.
+        let cpu = pc(32.0, None);
+        assert_eq!(auto_ctx(&dense14b(), &cpu, None), 32768);
+        assert!(options(&dense14b(), &pc(64.0, None), None).iter().all(|o| o.fit != Fit::TooBig));
+    }
+
+    #[test]
+    fn an_ordinary_model_stays_in_the_graphics_card() {
+        let vulkan = crate::engine::find("llama-vulkan");
+        let card = |gb: f64| Gpu { name: "g".into(), vendor: crate::hardware::Vendor::Nvidia, vram_gb: gb, integrated: false };
+        // 12 GB card: the model fits with a small context; Auto must not pick a size that pushes it out.
+        let hw = pc(64.0, Some(card(12.0)));
+        let auto = auto_ctx(&dense14b(), &hw, vulkan);
+        assert!(models::card_holds(need_gb(&dense14b(), auto), &hw, vulkan), "auto {auto}");
+        // Larger sizes stay available (slower), not "too big".
+        assert!(options(&dense14b(), &hw, vulkan).iter().all(|o| o.fit != Fit::TooBig));
+        // A card too small for the model at any size is no worse than no card.
+        let tiny = pc(64.0, Some(card(4.0)));
+        assert_eq!(auto_ctx(&dense14b(), &tiny, vulkan), auto_ctx(&dense14b(), &pc(64.0, None), None));
     }
 
     #[test]
