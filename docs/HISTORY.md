@@ -10,7 +10,30 @@ because it records the design and security decisions behind each feature. Newest
 | 0.1.1 (released 2026-12-06; in-app update from 0.1.0 verified on another PC) | Attachments (files and images) read in an isolated sandbox; model roles (a model per task); creating images (stable-diffusion.cpp) with memory safeguards; coding chats with their own model and instructions; search across chats; tokens/second; model Verify; more security hardening; redesigned chat bar and Setup |
 | 0.1.0 | Engine install + recommendation, model download, memory/context safeguards, streaming chat, web search with prompt-injection defences, custom models from Hugging Face, signed in-app updates |
 
-## After 0.1.1: editing images, demand ratings, fewer model switches (2026-12-06)
+## After 0.1.2 (2026-12-09)
+- **Scrolling up while an answer is being written works** (bug in 0.1.2 and before): any scroll that stayed within
+  60 px of the bottom counted as "at the bottom", and every scroll up starts there, so a fast answer pulled the
+  view back down. Now moving up at all stops the following (the scroll position, and directly the wheel, a swipe,
+  the Up / Page Up / Home keys, the scroll bar); it resumes at the bottom or with the ↓ button.
+- **Guide tab** beside Chat / Setup / Settings, replacing the help panel in the chat: how data is treated, why
+  there is a text engine and an image engine, how models and ratings work, how to use the app. The **?** button in
+  the chat bar was removed. Its text is static (in `index.html`).
+- **Messages from Lychnos in the top right corner** (`toast` → `#notices`), no longer over the conversation: each
+  has a close button, errors stay until closed, others go after 5 seconds, at most four are shown, a repeated
+  message replaces itself. Text only (`textContent`).
+- **The top bar shows everything that is running:** while an image is made it names the image model, and when
+  the chat model stays loaded beside it, both ("2 models running: … · …"; the full sentence in the tooltip).
+- **Tips and errors about the message bar** (a button turned on, attached files, a message that could not be
+  sent) show as a line right above the message box, in the interface's colours, with a close button (`hint`);
+  outside the Chat tab they become corner messages.
+- **Wording:** "The AI is stopped" is now "No model currently running" (top bar and the card over the message
+  box; button "Start the model"). In Setup, the third step "Ready to chat" is green once an engine and a model
+  are installed, and says whether a model is running (before, it stayed "to do" whenever the model was stopped).
+- **"Use as message"** next to Copy on code blocks in answers: puts the block's text in the message box (after
+  what is already there) without sending. Decided against sending in one click: what the AI writes can be shaped
+  by a web page it read, and it must only become a message when the user sends it, as with copy and paste.
+
+## 0.1.2: editing images, demand ratings, fewer model switches (2026-12-06)
 - **Editing images** with the same image engine (stable-diffusion.cpp `--ref-image`), no new engine. New catalog model
   **FLUX.2 [klein] 4B** (Apache-2.0, ungated; Q8_0 diffusion model + Qwen3-4B text encoder + FLUX.2 VAE, all pinned
   by revision and SHA-256): one model that creates and edits, 4 steps. FLUX.2 klein 9B was not used (non-commercial

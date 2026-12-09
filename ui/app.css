@@ -107,7 +107,7 @@ nav { display: flex; gap: 4px; }
 .tab:hover { background: var(--panel-2); color: var(--text); }
 .tab.active { background: var(--panel-2); color: var(--text); font-weight: 600; }
 .status { margin-left: auto; display: flex; align-items: center; gap: 8px; min-width: 0; }
-#status-text { color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 360px; }
+#status-text { color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 460px; }
 .dot { width: 9px; height: 9px; border-radius: 50%; background: var(--muted); flex: none; }
 .dot.ready { background: var(--good); }
 .dot.busy { background: var(--warn); animation: pulse 1.2s infinite; }
@@ -164,7 +164,8 @@ main { flex: 1; min-height: 0; display: flex; }
 .md table { border-collapse: collapse; }
 .md th, .md td { border: 1px solid var(--border); padding: 4px 8px; }
 .md a { color: var(--accent); }
-.copy-code { position: absolute; top: 6px; right: 6px; font-size: 11px; }
+.code-buttons { position: absolute; top: 6px; right: 6px; display: flex; gap: 6px; }
+.code-buttons .btn { font-size: 11px; }
 .msg-meta { margin-top: 8px; color: var(--muted); font-size: 11px; }
 details.reasoning { margin-bottom: 8px; color: var(--muted); font-size: 13px; }
 details.reasoning summary { cursor: pointer; user-select: none; }
@@ -219,6 +220,13 @@ select.chip { padding: 0 8px; color: var(--text); background: var(--panel-2); }
 .att.reading { color: var(--muted); font-style: italic; }
 .att .att-info { color: var(--muted); white-space: nowrap; }
 .att button { border: none; background: none; color: var(--muted); cursor: pointer; padding: 0 2px; font-size: 13px; }
+/* Tips and errors about the message bar: a line above it, in the interface's colours. */
+.composer-hint { display: flex; align-items: flex-start; gap: 8px; margin: 8px max(16px, calc((100% - 820px) / 2)) 0; padding: 7px 8px 7px 12px;
+  font-size: 12.5px; color: var(--muted); background: var(--panel-2); border: 1px solid var(--border); border-radius: 10px; }
+.composer-hint .text { flex: 1; white-space: pre-wrap; overflow-wrap: anywhere; }
+.composer-hint .mark::before { content: "ⓘ"; color: var(--accent); }
+.composer-hint.error { color: var(--text); border-color: var(--bad); }
+.composer-hint.error .mark::before { content: "⚠"; color: var(--bad); }
 .pending-note { margin: 4px 0 0; padding: 0 max(16px, calc((100% - 820px) / 2)); font-size: 11.5px; color: var(--muted); }
 .msg-atts { display: flex; flex-wrap: wrap; gap: 6px; justify-content: flex-end; margin-bottom: 6px; }
 .msg-atts .att { cursor: pointer; }
@@ -334,13 +342,14 @@ body:has(.preview-banner) .screen, body:has(.preview-banner) #app { height: calc
 .modal .card { max-width: 440px; width: 100%; }
 #modal-text { white-space: pre-wrap; overflow-wrap: anywhere; }
 .modal .actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 16px; }
-.toast {
-  /* Above the message box, so it never covers what the user is typing. */
-  position: fixed; bottom: 170px; left: 50%; transform: translateX(-50%);
-  background: var(--text); color: var(--bg); padding: 10px 16px; border-radius: 10px;
-  max-width: min(640px, calc(100% - 32px)); z-index: 11; box-shadow: 0 4px 20px rgb(0 0 0 / .2);
-}
-.toast.error { background: var(--bad); color: #fff; }
+/* Messages from Lychnos: top right corner, clear of the conversation and the message box. */
+.notices { position: fixed; top: 64px; right: 16px; z-index: 30; display: grid; gap: 8px; width: min(380px, calc(100% - 32px)); pointer-events: none; }
+.notice { pointer-events: auto; display: flex; align-items: flex-start; gap: 10px; padding: 10px 10px 10px 14px; border-radius: 10px;
+  background: var(--panel); color: var(--text); border: 1px solid var(--border); border-left: 4px solid var(--accent);
+  box-shadow: 0 6px 24px rgb(0 0 0 / .3); font-size: 13px; }
+.notice .text { flex: 1; overflow-wrap: anywhere; white-space: pre-wrap; }
+.notice.error { border-left-color: var(--bad); }
+.notice .icon-btn { flex: none; }
 
 @media (max-width: 900px) {
   .chat-list { width: 200px; }
@@ -452,16 +461,11 @@ h3.sub { font-size: 13.5px; margin: 14px 0 4px; }
 .to-bottom:hover { background: var(--panel-2); }
 
 /* Chat: help for the message bar */
-.help-chip { width: 30px; justify-content: center; padding: 0; font-weight: 700; }
-.composer-help {
-  position: absolute; left: max(16px, calc((100% - 820px) / 2)); right: max(16px, calc((100% - 820px) / 2));
-  bottom: 140px; z-index: 4; max-height: calc(100% - 180px); overflow-y: auto;
-  background: var(--panel); border: 1px solid var(--border); border-radius: 14px; padding: 14px 18px;
-  box-shadow: 0 8px 30px rgb(0 0 0 / .3); font-size: 13px;
-}
-.composer-help .help-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px; }
-.composer-help dl { margin: 0; display: grid; grid-template-columns: max-content 1fr; gap: 8px 14px; }
-.composer-help dt { font-weight: 600; white-space: nowrap; }
-.composer-help dd { margin: 0; color: var(--muted); }
-.composer-help dd b { color: var(--text); }
-.composer-help p { margin: 10px 0 0; }
+.help p, .help ul { margin: 0 0 10px; }
+.help ul { padding-left: 20px; }
+.help li { margin-bottom: 4px; }
+.help dl { margin: 0 0 10px; display: grid; grid-template-columns: max-content 1fr; gap: 8px 14px; }
+.help dt { font-weight: 600; white-space: nowrap; }
+.help dd { margin: 0; color: var(--muted); }
+.help dd b { color: var(--text); }
+.help .card > :last-child { margin-bottom: 0; }

@@ -33,12 +33,49 @@ function gb(bytes) {
 }
 
 let toastTimer;
+/// A message from Lychnos, in the top right corner of the window (never over the conversation or the
+/// message box). Errors stay until closed; other messages go away on their own after a few seconds.
 function toast(text, isError = false) {
-  const t = $("#toast");
-  t.textContent = text;
-  t.className = "toast" + (isError ? " error" : "");
-  clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => t.classList.add("hidden"), isError ? 9000 : 3500);
+  const box = $("#notices");
+  text = String(text);
+  // The same message again replaces the one still showing (no piles of duplicates).
+  [...box.children].filter((n) => n.dataset.text === text).forEach((n) => n.remove());
+  while (box.children.length >= 4) box.firstChild.remove();
+  const n = document.createElement("div");
+  n.className = "notice" + (isError ? " error" : "");
+  n.dataset.text = text;
+  if (isError) n.setAttribute("role", "alert");
+  const body = document.createElement("div");
+  body.className = "text";
+  body.textContent = text;
+  const x = document.createElement("button");
+  x.type = "button";
+  x.className = "icon-btn";
+  x.textContent = "✕";
+  x.title = "Close";
+  x.setAttribute("aria-label", "Close this message");
+  x.onclick = () => n.remove();
+  n.append(body, x);
+  box.appendChild(n);
+  if (!isError) setTimeout(() => n.remove(), 5000);
+}
+
+/// A message about the message bar itself (its buttons, attached files, sending): shown as a line right
+/// above the message box, in the interface's own colours, where the user is looking. Tips go away on
+/// their own; errors stay until closed or replaced. Outside the Chat tab it becomes a corner message.
+let hintTimer = null;
+function hint(text, isError = false) {
+  const el = $("#composer-hint");
+  if ($("#view-chat").classList.contains("hidden")) { toast(text, isError); return; }
+  el.querySelector(".text").textContent = String(text);
+  el.className = "composer-hint" + (isError ? " error" : "");
+  el.setAttribute("role", isError ? "alert" : "status");
+  clearTimeout(hintTimer);
+  if (!isError) hintTimer = setTimeout(clearHint, 8000);
+}
+function clearHint() {
+  clearTimeout(hintTimer);
+  $("#composer-hint").classList.add("hidden");
 }
 
 function confirmBox(text, okLabel = "Delete") {
@@ -78,12 +115,34 @@ function md(text) {
   div.innerHTML = html;
   div.querySelectorAll("pre").forEach((pre) => {
     const b = document.createElement("button");
-    b.className = "btn small copy-code";
+    b.className = "btn small";
     b.textContent = "Copy";
-    b.onclick = () => { navigator.clipboard.writeText(pre.innerText.replace(/Copy$/, "")); b.textContent = "Copied"; setTimeout(() => (b.textContent = "Copy"), 1500); };
-    pre.appendChild(b);
+    // The text of the block itself, read when a button is pressed (it grows while an answer arrives).
+    const text = () => (pre.querySelector("code") || pre).textContent.replace(/\n$/, "");
+    b.onclick = () => { navigator.clipboard.writeText(text()); b.textContent = "Copied"; setTimeout(() => (b.textContent = "Copy"), 1500); };
+    // "Use as message": into the message box, for the user to read, change and send. Never sent from here:
+    // what the AI writes (possibly shaped by a web page it read) only becomes a message when the user sends it.
+    const use = document.createElement("button");
+    use.className = "btn small use-code";
+    use.textContent = "Use as message";
+    use.title = "Put this text in the message box. You can change it before sending.";
+    use.onclick = () => useAsMessage(text());
+    const bar = document.createElement("span");
+    bar.className = "code-buttons";
+    bar.append(use, b);
+    pre.appendChild(bar);
   });
   return div;
+}
+
+/// Puts text from an answer in the message box (after what is already there), without sending it.
+function useAsMessage(text) {
+  const box = $("#input");
+  if (box.readOnly) return; // a question about the current message is open
+  box.value = box.value.trim() ? box.value.replace(/\s+$/, "") + "\n" + text : text;
+  box.dispatchEvent(new Event("input")); // resize the box
+  box.focus();
+  box.setSelectionRange(box.value.length, box.value.length);
 }
 
 // ------------------------------------------------------------------ first run
@@ -155,13 +214,37 @@ document.querySelectorAll(".tab").forEach((t) => (t.onclick = () => switchView(t
 
 function setStatus(s) {
   ui.status = s;
-  const busy = ["starting", "loading", "testing"].includes(s.phase);
-  $("#status-dot").className = "dot " + (s.phase === "ready" ? "ready" : busy ? "busy" : s.phase === "error" ? "error" : "");
-  $("#status-text").textContent = s.phase === "error" ? "Error — see the chat for details" : s.message;
-  $("#status-text").title = s.message;
+  renderStatus();
   const power = $("#power");
   power.textContent = s.phase === "stopped" || s.phase === "error" ? "Start" : "Stop";
   renderLock();
+}
+
+/// The top bar: what is running right now. Usually the chat model; while an image is being made, the
+/// image model too (both, when the chat model stays loaded beside it).
+function renderStatus() {
+  const s = ui.status;
+  const busy = ["starting", "loading", "testing"].includes(s.phase);
+  let text = s.phase === "error" ? "Error — see the chat for details" : s.message;
+  let full = s.message;
+  let dot = s.phase === "ready" ? "ready" : busy ? "busy" : s.phase === "error" ? "error" : "";
+  const img = ui.imageBusy;
+  if (img) {
+    const doing = `${img.name} is ${img.editing ? "editing" : "creating"} an image`;
+    if (s.phase === "ready") {
+      const chat = ui.overview?.models.find((m) => m.model.id === s.model)?.model.name || "The chat model";
+      text = `2 models running: ${chat} · ${img.name}`;
+      full = `${chat} is loaded and ready. ${doing}.`;
+    } else if (s.phase === "stopped") {
+      text = full = doing;
+      dot = "busy";
+    } else {
+      full = `${s.message} ${doing}.`;
+    }
+  }
+  $("#status-dot").className = "dot " + dot;
+  $("#status-text").textContent = text;
+  $("#status-text").title = full;
 }
 
 $("#power").onclick = async () => {
@@ -203,8 +286,8 @@ function renderLock() {
     html = `<div class="text"><b>The AI could not start.</b><div class="muted small">${esc(s.message)}</div></div>
             <button class="btn" data-open="logs">Logs</button><button class="btn primary" data-start>Try again</button>`;
   } else {
-    html = `<div class="text"><b>The AI is stopped.</b><div class="muted small">Start it to chat. It uses memory only while running.</div></div>
-            <button class="btn primary" data-start>Start AI</button>`;
+    html = `<div class="text"><b>No model currently running.</b><div class="muted small">Start one to chat. A model uses memory only while it runs.</div></div>
+            <button class="btn primary" data-start>Start the model</button>`;
   }
   lock.innerHTML = `<div class="card">${html}</div>`;
   lock.classList.remove("hidden");
@@ -243,11 +326,17 @@ function renderSetup() {
   const modelOk = ov.models.some((m) => m.installed && m.model.id === ov.settings.model);
   const ready = ui.status.phase === "ready";
 
-  $("#setup-steps").innerHTML = [
-    ["AI engine", engineOk],
-    ["Model", modelOk],
-    ["Ready to chat", ready],
-  ].map(([n, ok], i) => `<div class="step ${ok ? "done" : "todo"}"><b>${ok ? "✓" : i + 1}. ${n}</b><span class="muted small">${ok ? "Done" : i === 2 ? "Start the AI" : "To do"}</span></div>`).join("");
+  // The third step is done once the first two are: setup is complete. Whether a model is running right
+  // now is a different matter (it is started and stopped at will), told in words, not as "to do".
+  const setUp = engineOk && modelOk;
+  const steps = [
+    ["AI engine", engineOk, engineOk ? "Done" : "To do"],
+    ["Model", modelOk, modelOk ? "Done" : "To do"],
+    ["Ready to chat", setUp, !setUp ? "After the two steps before" : ready ? "A model is running" : "Press Start (top right) to load the model"],
+  ];
+  $("#setup-steps").innerHTML = steps
+    .map(([n, ok, note], i) => `<div class="step ${ok ? "done" : "todo"}"><b>${ok ? "✓" : i + 1}. ${n}</b><span class="muted small">${note}</span></div>`)
+    .join("");
 
   const gpus = hw.gpus.length
     ? hw.gpus.map((g) => `<div><span>GPU (${g.integrated ? "built-in" : "graphics card"})</span>${esc(g.name)}${g.integrated ? "" : ` · ${g.vramGb} GB`}</div>`).join("")
@@ -852,6 +941,7 @@ async function showChat(id) {
   ui.coding = !!ui.chat?.coding;
   ui.editSource = null;
   ui.closeSwitch?.(); // a switch question belongs to the chat it was asked in
+  clearHint(); // so does a tip or error about the message bar
   // So does an answer given in a new chat that was never sent.
   for (const k of Object.keys(ui.keepModel)) if (k.startsWith("new|")) delete ui.keepModel[k];
   renderCodeToggle();
@@ -1034,7 +1124,7 @@ function renderPending() {
   const images = ui.pending.some((a) => a.kind === "image");
   renderImageToggle(); // the hint in the message box (create or edit)
   if (images && !ui.imageMode && ui.status.phase === "ready" && !ui.status.vision)
-    toast("The current model can't see images. In Setup, under “Models for each task”, choose one for “Reading images”.", true);
+    hint("The current model can't see images. In Setup, under “Models for each task”, choose one for “Reading images”.", true);
 }
 
 function addAttachments(outcome) {
@@ -1044,12 +1134,12 @@ function addAttachments(outcome) {
   ui.pending.push(...added);
   const errors = [...outcome.errors];
   if (added.length < outcome.added.length) errors.push("At most 10 attachments per message.");
-  if (errors.length) toast(errors.join("\n"), true);
+  if (errors.length) hint(errors.join("\n"), true);
   renderPending();
 }
 
 $("#attach").onclick = async () => {
-  try { addAttachments(await invoke("pick_attachments")); } catch (e) { toast(String(e), true); }
+  try { addAttachments(await invoke("pick_attachments")); } catch (e) { hint(String(e), true); }
 };
 
 // Files dropped anywhere on the window (handled by the app itself, which reads them).
@@ -1078,9 +1168,9 @@ $("#input").addEventListener("paste", (e) => {
         const added = await invoke("attach_pasted", { name: f.name || "pasted image.png", data: reader.result });
         ui.reading = Math.max(0, ui.reading - 1);
         addAttachments({ added: [added], errors: [] });
-      } catch (err) { done(); toast(String(err), true); }
+      } catch (err) { done(); hint(String(err), true); }
     };
-    reader.onerror = () => { done(); toast("Couldn't read the pasted image.", true); };
+    reader.onerror = () => { done(); hint("Couldn't read the pasted image.", true); };
     reader.readAsDataURL(f);
   }
 });
@@ -1128,11 +1218,12 @@ document.addEventListener("auxclick", openLink);
 // notes), and a ↓ button takes them to the latest message.
 const scroller = { stick: true };
 const nearBottom = (box) => box.scrollHeight - box.scrollTop - box.clientHeight < 60;
-const toBottom = () => { const box = $("#messages"); box.scrollTop = box.scrollHeight; };
+let lastTop = 0; // where the view was at the last scroll, to tell the reader moving up from content growing
+const toBottom = () => { const box = $("#messages"); box.scrollTop = box.scrollHeight; lastTop = box.scrollTop; };
 // Content that grows after it is shown (streamed text, images decoding) keeps a stuck reader at the bottom.
 const grow = new ResizeObserver(() => {
   if (scroller.stick) toBottom();
-  else $("#to-bottom").classList.toggle("hidden", nearBottom($("#messages")));
+  else { const box = $("#messages"); $("#to-bottom").classList.toggle("hidden", box.scrollHeight - box.scrollTop - box.clientHeight <= 4); }
 });
 // Opening "Thought process" or a list of sources is the reader looking at that part: the view stays
 // there instead of following to the bottom.
@@ -1155,14 +1246,34 @@ function holdSize(img, id) {
 }
 // Only the reader moving up stops following: content growing (and the browser keeping the view steady
 // while it does) also fires scroll events, which must not.
-let lastTop = 0;
+const gapBelow = (box) => box.scrollHeight - box.scrollTop - box.clientHeight;
 $("#messages").addEventListener("scroll", () => {
   const box = $("#messages");
-  if (nearBottom(box)) scroller.stick = true;
-  else if (box.scrollTop < lastTop - 1) scroller.stick = false;
+  const gap = gapBelow(box);
+  // Moving up, even a little, stops following (also while an answer is arriving). Following starts
+  // again at the very bottom, or when the reader scrolls down to near it.
+  if (box.scrollTop < lastTop - 1 && gap > 4) scroller.stick = false;
+  else if (gap <= 4 || (box.scrollTop > lastTop && gap < 60)) scroller.stick = true;
   lastTop = box.scrollTop;
-  $("#to-bottom").classList.toggle("hidden", scroller.stick || nearBottom(box));
+  $("#to-bottom").classList.toggle("hidden", scroller.stick || gap <= 4);
 }, { passive: true });
+// The reader's own input says it first, before the next piece of an answer can pull the view back:
+// the wheel or a swipe upwards, the keys that go up, or taking hold of the scroll bar.
+const stopFollowing = () => {
+  const box = $("#messages");
+  if (box.scrollHeight <= box.clientHeight) return; // nothing to scroll
+  scroller.stick = false;
+  $("#to-bottom").classList.remove("hidden");
+};
+$("#messages").addEventListener("wheel", (e) => { if (e.deltaY < 0) stopFollowing(); }, { passive: true });
+let touchY = null;
+$("#messages").addEventListener("touchstart", (e) => { touchY = e.touches[0]?.clientY ?? null; }, { passive: true });
+$("#messages").addEventListener("touchmove", (e) => {
+  const y = e.touches[0]?.clientY;
+  if (touchY !== null && y > touchY + 4) stopFollowing(); // finger moving down = view moving up
+}, { passive: true });
+$("#messages").addEventListener("keydown", (e) => { if (["ArrowUp", "PageUp", "Home"].includes(e.key)) stopFollowing(); });
+$("#messages").addEventListener("pointerdown", (e) => { if (e.target === e.currentTarget && e.offsetX >= e.currentTarget.clientWidth) stopFollowing(); });
 $("#to-bottom").onclick = () => {
   scroller.stick = true;
   $("#to-bottom").classList.add("hidden");
@@ -1208,7 +1319,7 @@ $("#composer").onsubmit = async (e) => {
   if (ui.asking) return; // the switch question is open
   const text = input.value.trim();
   const files = [...ui.pending];
-  if (ui.reading) { toast("Wait a moment: an attached file is still being read."); return; }
+  if (ui.reading) { hint("Wait a moment: an attached file is still being read."); return; }
   if (ui.imageMode) { if (text) createImage(text); return; }
   if ((!text && !files.length) || ui.status.phase !== "ready") return;
   // Model roles: another model is set for this message, but the loaded one could answer too. Ask.
@@ -1228,9 +1339,9 @@ $("#composer").onsubmit = async (e) => {
   // Dismissed, or another chat was opened meanwhile: nothing is sent (the message stays in the box).
   if (keepLoaded === null || ui.chatId !== askedIn) return;
   // A file pasted or dropped while the question was open isn't part of what was asked about.
-  if (ui.reading) { toast("Wait a moment: an attached file is still being read."); return; }
+  if (ui.reading) { hint("Wait a moment: an attached file is still being read."); return; }
   if (ui.pending.length !== files.length || ui.pending.some((a, i) => a !== files[i])) {
-    toast("The attached files changed. Send the message again.");
+    hint("The attached files changed. Send the message again.");
     return;
   }
   input.value = "";
@@ -1300,7 +1411,7 @@ $("#composer").onsubmit = async (e) => {
     ui.chat = await invoke("get_chat", { id });
     renderMessages();
   } catch (err) {
-    toast(String(err), true);
+    hint(String(err), true);
     if (!started) {
       // Refused before anything was saved (e.g. an image for a model that can't see): give the
       // message and its attachments back, so nothing is lost.
@@ -1372,7 +1483,7 @@ function renderImageToggle() {
 function imageReady() {
   const s = ui.overview?.settings;
   if (s && (!s.imageEngine || !s.imageModel)) {
-    toast("To create or edit images, first install the image engine (Setup → “AI engines”) and an image model (Setup → “Models”).", true);
+    hint("To create or edit images, first install the image engine (Setup → “AI engines”) and an image model (Setup → “Models”).", true);
     return false;
   }
   return true;
@@ -1387,7 +1498,7 @@ $("#image-toggle").onclick = async () => {
   renderImageToggle();
   const chosen = ui.imageMode && ui.overview.imageModels.find((m) => m.model.id === s.imageModel);
   if (chosen && !comfortable(chosen.fit))
-    toast(`${chosen.model.name} needs about ${chosen.needGb} GB while it works, which is a lot for this PC (${chosen.fitNote}). Lychnos checks the free memory before each image, and may make it smaller or refuse.`, chosen.fit === "tooBig");
+    hint(`${chosen.model.name} needs about ${chosen.needGb} GB while it works, which is a lot for this PC (${chosen.fitNote}). Lychnos checks the free memory before each image, and may make it smaller or refuse.`, chosen.fit === "tooBig");
   // Back to chatting: load the chat model again if it was unloaded for an image.
   if (!ui.imageMode && ui.status.phase === "stopped" && s?.model) invoke("start_engine").catch(() => {});
   $("#input").focus();
@@ -1397,7 +1508,7 @@ async function createImage(text) {
   // Editing: one picture attached now, or one chosen with "Edit".
   const files = ui.pending;
   if (files.length && (files.length > 1 || files[0].kind !== "image" || ui.editSource)) {
-    toast("To edit, attach one picture (or use ✏️ Edit on an image in the chat). Other attachments can't be used with 🎨 Image.", true);
+    hint("To edit, attach one picture (or use ✏️ Edit on an image in the chat). Other attachments can't be used with 🎨 Image.", true);
     return;
   }
   const source = files[0] || null;
@@ -1445,6 +1556,10 @@ async function createImage(text) {
     else if (ev.kind === "error") { el.className = "msg assistant error"; bubble.textContent = ev.message; }
   };
   setGenerating(true);
+  // Shown in the top bar while the image is made (the model that does it, as the backend chooses it).
+  const maker = source || edit ? ui.overview?.editingModel : ui.overview?.settings.imageModel;
+  ui.imageBusy = { name: ui.overview?.imageModels.find((x) => x.model.id === maker)?.model.name || "The image model", editing: !!(source || edit) };
+  renderStatus();
   try {
     const id = await invoke("create_image", {
       chatId: ui.chatId, prompt: text, shape: $("#image-shape").value,
@@ -1454,7 +1569,7 @@ async function createImage(text) {
     ui.chat = await invoke("get_chat", { id });
     renderMessages();
   } catch (err) {
-    toast(String(err), true);
+    hint(String(err), true);
     if (!started) {
       ui.chat.messages = ui.chat.messages.filter((m) => m !== sentMsg);
       if (!ui.chat.messages.length && !ui.chatId) ui.chat = null;
@@ -1471,6 +1586,8 @@ async function createImage(text) {
       renderMessages();
     }
   } finally {
+    ui.imageBusy = null;
+    renderStatus();
     setGenerating(false);
     loadChats();
   }
@@ -1481,7 +1598,7 @@ function canEditNow() {
   const s = ui.overview?.settings;
   if (!s || ui.overview.editingModel) return true;
   const name = ui.overview.imageModels.find((x) => x.model.id === s.imageModel)?.model.name || "The image model";
-  toast(`${name} can only create images, not edit them. In Setup → “Models”, download an image model that can edit (filter “Editing images”).`, true);
+  hint(`${name} can only create images, not edit them. In Setup → “Models”, download an image model that can edit (filter “Editing images”).`, true);
   return false;
 }
 
@@ -1504,22 +1621,11 @@ $("#code-toggle").onclick = async () => {
     try { await call("set_chat_coding", { id: ui.chatId, coding: ui.coding }); ui.chat.coding = ui.coding; } catch { /* shown */ }
   }
   const s = ui.overview?.settings;
-  if (ui.coding && s && !s.codingModel) toast("Coding chat on. Tip: choose a model for coding in Setup; until then the chat model answers.");
+  if (ui.coding && s && !s.codingModel) hint("Coding chat on. Tip: choose a model for coding in Setup; until then the chat model answers.");
   $("#input").focus();
 };
 
-// ------------------------------------------------------------------ help for the message bar
-
-function showHelp(on) {
-  $("#composer-help").classList.toggle("hidden", !on);
-  $("#help-toggle").classList.toggle("on", on);
-  $("#help-toggle").setAttribute("aria-expanded", on);
-}
-$("#help-toggle").onclick = (e) => { e.stopPropagation(); showHelp($("#composer-help").classList.contains("hidden")); };
-document.addEventListener("click", (e) => {
-  if (e.target.closest("[data-close-help]") || (!e.target.closest("#composer-help") && !$("#composer-help").classList.contains("hidden"))) showHelp(false);
-});
-document.addEventListener("keydown", (e) => { if (e.key === "Escape") showHelp(false); });
+$("#composer-hint .icon-btn").onclick = clearHint;
 
 // ------------------------------------------------------------------ web search
 
@@ -1538,7 +1644,7 @@ $("#web-toggle").onclick = async () => {
   await call("set_web_search", { enabled: on });
   ui.overview.settings.webSearch = on;
   renderWebToggle();
-  toast(on ? "Web search on: the AI can look things up online." : "Web search off: nothing leaves this PC.");
+  hint(on ? "Web search on: the AI can look things up online." : "Web search off: nothing leaves this PC.");
   $("#input").focus();
 };
 
@@ -1569,6 +1675,7 @@ $("#search-test").onclick = async () => {
 
 function setGenerating(on) {
   ui.generating = on;
+  if (on) clearHint(); // a tip or error about the previous attempt
   $("#send").textContent = on ? "Stop" : "Send";
   $("#send").classList.toggle("stop", on);
   renderLock();

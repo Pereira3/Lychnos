@@ -43,7 +43,7 @@ pub struct Status {
 
 impl Status {
     fn stopped() -> Self {
-        Status { phase: Phase::Stopped, message: "The AI is stopped.".into(), model: None, engine: None, vision: false, ctx_size: 0 }
+        Status { phase: Phase::Stopped, message: "No model currently running.".into(), model: None, engine: None, vision: false, ctx_size: 0 }
     }
 }
 
@@ -362,7 +362,7 @@ impl Server {
         self.run.fetch_add(1, Ordering::SeqCst);
         self.kill().await;
         let _ = fs::remove_file(pid_file(paths));
-        self.set(app, Phase::Stopped, "The AI is stopped.", None);
+        self.set(app, Phase::Stopped, "No model currently running.", None);
     }
 
     async fn kill(&self) {

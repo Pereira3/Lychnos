@@ -62,7 +62,12 @@ Windows 10; the installer adds it only if it is missing.
     can't see your project's files: paste or attach the code you're asking about.
   - **🎨 Image**: your message becomes the description of a picture to create, or of a change to a picture (see
     *Creating and editing images*).
-  - **?**: explains these buttons.
+  - The **Guide** tab (top of the window) explains these buttons, how your data is treated, why there are two
+    engines and how models work.
+  - In an answer, a block of code or suggested text has **Copy** and **Use as message**: the second puts the text
+    in the message box for you to read, change and send (nothing the AI writes is sent on its own).
+  - Tips and errors about the message bar appear right above it; other messages from Lychnos appear in the top
+    right corner. Errors stay until you close them.
   - **🌐 Web**: lets the AI search the internet (see *Web search*).
 - **Chats list:** search across all chats, rename ✎, export as Markdown ⤓, delete ✕.
 - **Start / Stop** (top right): the AI uses a lot of memory while running; stop it to free memory.

@@ -35,6 +35,7 @@
         <button data-view="chat" class="tab active">Chat</button>
         <button data-view="setup" class="tab">Setup</button>
         <button data-view="settings" class="tab">Settings</button>
+        <button data-view="help" class="tab">Guide</button>
       </nav>
       <div class="status">
         <span id="status-dot" class="dot"></span>
@@ -61,10 +62,87 @@
             <button id="switch-no" type="button" class="btn small"></button>
             <button id="switch-close" type="button" class="icon-btn" aria-label="Cancel" title="Cancel (the message is not sent)">✕</button>
           </div>
+          <div id="composer-hint" class="composer-hint hidden"><span class="mark" aria-hidden="true"></span><span class="text"></span><button type="button" class="icon-btn" aria-label="Close this message" title="Close">✕</button></div>
           <div id="pending" class="pending hidden"></div>
           <p id="pending-note" class="pending-note hidden">Attached files are only read, never run, and are opened in an isolated helper with no network or access to your files. Their content isn't checked by Lychnos: text inside a file can try to mislead the AI, so be careful with files from unknown sources.</p>
-          <div id="composer-help" class="composer-help hidden" role="dialog" aria-label="How to use the message bar">
-            <div class="help-head"><b>How to use the message bar</b><button type="button" class="icon-btn" data-close-help aria-label="Close">✕</button></div>
+          <form id="composer">
+            <div class="composer-box">
+              <textarea id="input" rows="1" placeholder="Ask Lychnos…  (Enter to send, Shift+Enter for a new line)"></textarea>
+              <div class="composer-bar">
+                <div class="composer-tools">
+                  <button id="attach" type="button" class="chip" title="Attach files or images (or drop them on the window, or paste an image).&#10;&#10;Attached files are only read, never run, and are opened in an isolated helper with no network or access to your files. Their content isn't checked by Lychnos: text inside a file can try to mislead the AI, so be careful with files from unknown sources.">📎 Attach</button>
+                  <span class="chip-sep"></span>
+                  <button id="code-toggle" type="button" class="chip" aria-pressed="false" title="Coding chat: answered by the model chosen for coding in Setup. Click to turn on for this chat.">&lt;/&gt; Code</button>
+                  <button id="image-toggle" type="button" class="chip" aria-pressed="false" title="Create or edit an image: your message is the description of the picture (or of the change). Click to turn on.">🎨 Image</button>
+                  <select id="image-shape" class="chip image-shape hidden" title="Shape of the image"><option value="square">Square</option><option value="wide">Wide</option><option value="tall">Tall</option></select>
+                  <button id="web-toggle" type="button" class="chip" aria-pressed="false" title="Web search is off: the AI only uses what it already knows. Click to let it search the internet.">🌐 Web</button>
+                </div>
+                <button id="send" class="btn primary send-btn" type="submit">Send</button>
+              </div>
+            </div>
+          </form>
+        </div>
+      </section>
+
+      <!-- Guide -->
+      <section id="view-help" class="view hidden scroll">
+        <div class="page help">
+          <div class="card">
+            <h2>Your data stays on this PC</h2>
+            <p>Lychnos runs the AI on your own computer. Your chats, the files and pictures you give it, the answers
+              and the images it creates are stored and processed here, and are never sent anywhere. There is no
+              account, no analytics and nothing running in the cloud.</p>
+            <p>Lychnos only uses the internet when you ask for it:</p>
+            <ul>
+              <li><b>Downloading</b> an engine or a model (from GitHub and Hugging Face): they see your internet
+                address and what you downloaded, nothing about your chats.</li>
+              <li><b>🌐 Web</b>, when you turn it on for a chat: only the search words and the pages the AI opens leave
+                this PC. It is off by default.</li>
+              <li><b>Checking for updates</b>, which you can switch off in Settings.</li>
+            </ul>
+            <p class="muted small">Everything is kept in one folder (Settings shows where), so it is easy to back up or
+              delete. Closing Lychnos always stops the AI and frees its memory.</p>
+          </div>
+          <div class="card">
+            <h2>Engines: the programs that run the AI</h2>
+            <p>A model is only a large data file. An <b>engine</b> is the program that loads it and does the work.
+              Lychnos uses two, because text and pictures are produced in different ways:</p>
+            <dl>
+              <dt>Text engine</dt>
+              <dd>Runs the models that chat, write code and read images (llama.cpp). You need this one.</dd>
+              <dt>Image engine</dt>
+              <dd>Runs the models that create and edit pictures (stable-diffusion.cpp). Optional: install it only if
+                you want images.</dd>
+            </dl>
+            <p>Each engine comes in builds for different hardware (NVIDIA cards, other graphics cards, or the
+              processor alone). <b>Install recommended</b> in Setup picks the right one for this PC. Engines are
+              downloaded from their official pages and checked before use; they run only on this PC and are never
+              given access to the internet by Lychnos.</p>
+          </div>
+          <div class="card">
+            <h2>Models: the AI itself</h2>
+            <p>Each model is good at certain things, and bigger models answer better but need more memory and are
+              slower. Setup lists them with a rating for <i>this</i> PC:</p>
+            <dl>
+              <dt><span class="demand low">Low demand</span></dt><dd>Runs easily.</dd>
+              <dt><span class="demand medium">Medium demand</span></dt><dd>Runs well; uses a good part of the memory.</dd>
+              <dt><span class="demand high">High demand</span></dt><dd>Works, but slowly or with little memory left for other programs.</dd>
+              <dt><span class="demand tooBig">Not recommended</span></dt><dd>Too big or too slow for this PC.</dd>
+            </dl>
+            <p>One model is marked <b>Recommended</b>: the best one this PC runs well. Before a model is loaded,
+              Lychnos also checks the memory that is free at that moment and refuses what would not fit, so the PC
+              is not brought to a halt.</p>
+            <p>Under <b>Models for each task</b> you choose which model does what: chatting, coding, reading images,
+              creating images and editing images. Only one text model is loaded at a time; when another one is set
+              for a message, Lychnos loads it (and asks first when the loaded one could also answer).</p>
+            <p class="muted small">You can also add other models from Hugging Face (Setup → Models). Each model has its
+              own license, shown in Setup; what you make with it is your responsibility.</p>
+          </div>
+          <div class="card">
+            <h2>Using Lychnos</h2>
+            <p><b>First time:</b> in Setup, install the text engine, download a model, and press <b>Start</b> (top
+              right). Then write in the Chat tab.</p>
+            <p>The buttons under the message box:</p>
             <dl>
               <dt>📎 Attach</dt>
               <dd>Add text or code files, PDF, Word or images (you can also drop files on the window or paste a screenshot).
@@ -77,31 +155,18 @@
               <dd>Your message becomes the description of a <b>picture to create</b> (choose Square, Wide or Tall).
                 To <b>edit</b> a picture, attach it (or use ✏️ Edit on a picture in the chat) and describe the change,
                 e.g. “make it night”. Editing needs an image model that can edit: some can only create
-                (Setup → Models for each task → <i>Editing images</i>). Pictures you edit stay on this PC.</dd>
+                (Setup → Models for each task → <i>Editing images</i>).</dd>
               <dt>🌐 Web</dt>
-              <dd>Lets the AI search the internet and read pages. Only the search words and the pages it opens leave this
-                PC, never your chats or files. Off by default.</dd>
+              <dd>Lets the AI search the internet and read pages for this chat. Off by default.</dd>
             </dl>
-            <p class="muted small">A button that is on is coloured. Enter sends, Shift+Enter adds a line, the red Stop
-              button interrupts. Everything else stays and runs on this PC.</p>
+            <p>A button that is on is coloured. <b>Enter</b> sends, <b>Shift+Enter</b> adds a line, the red
+              <b>Stop</b> button interrupts.</p>
+            <p>In an answer, a block of code or suggested text has two buttons: <b>Copy</b>, and <b>Use as
+              message</b>, which puts the text in the message box so you can read or change it before sending. Nothing
+              the AI writes is ever sent or run on its own.</p>
+            <p class="muted small">While an answer arrives the chat follows it; scroll up to stop following, and use the
+              ↓ button to return. Tips and errors about the message bar appear right above it, other messages in the top right corner; errors stay until you close them.</p>
           </div>
-          <form id="composer">
-            <div class="composer-box">
-              <textarea id="input" rows="1" placeholder="Ask Lychnos…  (Enter to send, Shift+Enter for a new line)"></textarea>
-              <div class="composer-bar">
-                <div class="composer-tools">
-                  <button id="attach" type="button" class="chip" title="Attach files or images (or drop them on the window, or paste an image).&#10;&#10;Attached files are only read, never run, and are opened in an isolated helper with no network or access to your files. Their content isn't checked by Lychnos: text inside a file can try to mislead the AI, so be careful with files from unknown sources.">📎 Attach</button>
-                  <span class="chip-sep"></span>
-                  <button id="code-toggle" type="button" class="chip" aria-pressed="false" title="Coding chat: answered by the model chosen for coding in Setup. Click to turn on for this chat.">&lt;/&gt; Code</button>
-                  <button id="image-toggle" type="button" class="chip" aria-pressed="false" title="Create or edit an image: your message is the description of the picture (or of the change). Click to turn on.">🎨 Image</button>
-                  <select id="image-shape" class="chip image-shape hidden" title="Shape of the image"><option value="square">Square</option><option value="wide">Wide</option><option value="tall">Tall</option></select>
-                  <button id="web-toggle" type="button" class="chip" aria-pressed="false" title="Web search is off: the AI only uses what it already knows. Click to let it search the internet.">🌐 Web</button>
-                  <button id="help-toggle" type="button" class="chip help-chip" aria-expanded="false" aria-controls="composer-help" title="How to use these buttons">?</button>
-                </div>
-                <button id="send" class="btn primary send-btn" type="submit">Send</button>
-              </div>
-            </div>
-          </form>
         </div>
       </section>
 
@@ -242,7 +307,7 @@
 
   <div id="modal" class="modal hidden"><div class="card"><p id="modal-text"></p>
     <div class="actions"><button id="modal-cancel" class="btn">Cancel</button><button id="modal-ok" class="btn danger">OK</button></div></div></div>
-  <div id="toast" class="toast hidden"></div>
+  <div id="notices" class="notices" role="status" aria-live="polite"></div>
 
   <script src="app.js"></script>
 </body>
