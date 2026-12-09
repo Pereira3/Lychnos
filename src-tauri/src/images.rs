@@ -160,6 +160,19 @@ pub fn editing_model(paths: &Paths, chosen: Option<&str>, image_model: Option<&s
         .or_else(|| catalog().into_iter().filter(usable).max_by_key(|m| m.gpu_score))
 }
 
+/// The downloaded model to create images with when the one in use is gone: the best one this PC runs
+/// (see `recommend`), or simply the best one if none is rated as running here.
+pub fn best_installed(paths: &Paths, hw: &Hardware, build: Option<&Build>) -> Option<String> {
+    best_of(catalog().into_iter().filter(|m| is_installed(paths, m)).collect(), hw, build)
+}
+
+fn best_of(models: Vec<ImageModel>, hw: &Hardware, build: Option<&Build>) -> Option<String> {
+    let gpu = uses_gpu(hw, build);
+    let score = |m: &ImageModel| if gpu { m.gpu_score } else { m.cpu_score };
+    crate::models::best_quality(models.iter().map(|m| (score(m), fit_for(m, hw, build).0, m.id.clone())))
+        .or_else(|| models.iter().max_by_key(|m| score(m)).map(|m| m.id.clone()))
+}
+
 /// The best-quality model for editing images (only models that can edit).
 pub fn recommend_editing(hw: &Hardware, build: Option<&Build>) -> Option<String> {
     let gpu = uses_gpu(hw, build);
@@ -704,6 +717,21 @@ mod tests {
     }
 
     #[test]
+    fn a_replacement_image_model_is_one_the_pc_runs() {
+        // 12 GB PC without a graphics card, all models downloaded: Z-Image's small size (7 GB) is too
+        // much there, Stable Diffusion 1.5 works. The best one that runs is chosen, not the best overall.
+        let pc = Hardware { cpu_name: "x".into(), cpu_cores: 8, ram_gb: 11.9, avx2: true, gpus: vec![] };
+        let cpu = crate::engine::find("sd-cpu");
+        let left: Vec<ImageModel> = catalog().into_iter().filter(|m| m.id != "flux2-klein-4b").collect();
+        let pick = best_of(left.clone(), &pc, cpu).unwrap();
+        assert_ne!(fit_for(&find(&pick).unwrap(), &pc, cpu).0, Fit::TooBig, "{pick}");
+        // If nothing runs here, still one of them (the user can then see why in Setup), never none.
+        let tiny = Hardware { ram_gb: 2.0, ..pc };
+        assert!(best_of(left, &tiny, cpu).is_some());
+        assert_eq!(best_of(vec![], &tiny, cpu), None);
+    }
+
+    #[test]
     fn every_image_model_shows_its_license() {
         for m in catalog() {
             assert!(!m.license.is_empty() && m.license_url.starts_with("https://"), "{}", m.id);
@@ -720,9 +748,10 @@ mod tests {
         assert!(pick.need_gb[1] <= pc.ram_gb * 0.5, "{}", pick.id);
         assert_eq!(recommend_editing(&pc, cpu), None);
         // A "16 GB" PC (15.8 reported) without a graphics card: editing with FLUX.2 klein needs 8 GB at the
-        // small size, more than half of it, and would be refused most of the time: not recommended.
+        // small size, more than half of it, and would be refused most of the time: not recommended. Its
+        // smaller file (7 GB) is the one for such a PC.
         let pc16 = Hardware { ram_gb: 15.8, ..pc.clone() };
-        assert_eq!(recommend_editing(&pc16, cpu), None);
+        assert_eq!(recommend_editing(&pc16, cpu).as_deref(), Some("flux2-klein-4b-small"));
         let pick = recommend(&pc16, cpu).and_then(|id| find(&id)).expect("a model");
         assert!(pick.need_gb[1] <= pc16.ram_gb * 0.5, "{}", pick.id);
     }

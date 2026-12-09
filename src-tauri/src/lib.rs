@@ -7,6 +7,7 @@ mod gguf;
 mod hardware;
 mod hf;
 mod images;
+mod import;
 mod models;
 mod paths;
 mod server;
@@ -128,6 +129,7 @@ fn activate_root(state: &AppState, root: PathBuf) -> anyhow::Result<()> {
         // Attachments added but never sent last time (they may hold extracted text).
         attach::clear_pending(&p);
         images::clear_work(&p);
+        import::clear_unfinished(&p.models());
     }
     *state.settings.lock().unwrap() = Settings::load(&p);
     *state.paths.write().unwrap() = Some(p);
@@ -137,6 +139,9 @@ fn activate_root(state: &AppState, root: PathBuf) -> anyhow::Result<()> {
 #[tauri::command]
 async fn set_root(app: AppHandle, state: State<'_, AppState>, path: String) -> Res<()> {
     not_while_generating(&state)?;
+    if state.is_running("import") {
+        return Err("Wait until the model file has been imported (or cancel it) first.".into());
+    }
     // Only the default folder, or the LychnosData folder inside one the user just picked in the
     // folder dialog (never an arbitrary path, e.g. a network share).
     let wanted = PathBuf::from(&path);
@@ -373,6 +378,111 @@ async fn add_custom_model(state: State<'_, AppState>, repo: String, path: String
     Ok(model.id)
 }
 
+/// Adds a text model from a `.gguf` file that is already on this PC (downloaded elsewhere, or used
+/// with another program). The file is chosen in a dialog shown by Lychnos, never named by the page,
+/// and is copied into the data folder, where it is treated like a downloaded model; the original is
+/// not changed. A model split into several files is joined into one. Nothing goes online.
+/// Returns the new model's ID, or nothing if the dialog was closed.
+#[tauri::command]
+async fn import_model(app: AppHandle, state: State<'_, AppState>) -> Res<Option<String>> {
+    not_in_preview()?;
+    let paths = state.paths()?;
+    let chosen = app.dialog().file().add_filter("Models in GGUF format", &["gguf"]).blocking_pick_file().and_then(|p| p.into_path().ok());
+    let Some(src) = chosen else { return Ok(None) };
+    let pick = import::picked(&src).map_err(err)?;
+    if pick.parts.iter().any(|p| p.starts_with(paths.models())) {
+        return Err("That file is already in Lychnos's own models folder.".into());
+    }
+    if models::find(&paths, &pick.id).is_some() || models::is_installed(&paths, &pick.id) {
+        return Err(format!("A model named “{}” is already in the list. Delete it there first to import it again.", pick.name));
+    }
+    // It has to be a model the chat engine can describe (this reads only the file's header).
+    let first = pick.parts[0].clone();
+    let info = tokio::task::spawn_blocking(move || gguf::read(&first))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| format!("That file is not a text model Lychnos can load: {e:#}"))?;
+    // A split model is joined with a tool that comes with the chat engine.
+    let tool = if pick.parts.len() > 1 {
+        let engine = state
+            .settings()
+            .engine
+            .and_then(|id| engine::installed(&paths, &id))
+            .ok_or("This model is split into several files. Install an AI engine in Setup first: it brings the tool that joins them.")?;
+        let tool = engine.server_exe().with_file_name("llama-gguf-split.exe");
+        if !tool.is_file() {
+            return Err("The installed AI engine has no tool to join split models. Remove the engine in Setup and install it again to get the latest version.".into());
+        }
+        if !paths::inside_user_profile(&paths.root) {
+            paths::require_tree_owned_by_me(&engine.bin_dir)
+                .map_err(|e| format!("Lychnos won't run the AI engine's tool: {e:#}. Remove the engine in Setup and install it again."))?;
+        }
+        Some(tool)
+    } else {
+        None
+    };
+
+    let task = "import".to_string();
+    let cancel = state.begin_task(&task)?;
+    let part = paths.models().join(format!("{}.gguf.part", pick.id));
+    let dest = models::file_path(&paths, &pick.id);
+    let result: anyhow::Result<String> = async {
+        std::fs::create_dir_all(paths.models())?;
+        let _ = std::fs::remove_file(&part);
+        match &tool {
+            Some(tool) => import::join(&app, tool, &pick.parts[0], &part, pick.bytes, &task, cancel.clone()).await?,
+            None => {
+                let (a, from, to, t, c) = (app.clone(), pick.parts[0].clone(), part.clone(), task.clone(), cancel.clone());
+                tokio::task::spawn_blocking(move || import::copy(&a, &from, &to, &t, &c)).await??;
+            }
+        }
+        // The copy must still be a model (this also catches parts that joined into nonsense).
+        let check = part.clone();
+        tokio::task::spawn_blocking(move || gguf::read(&check)).await??;
+        // Its fingerprint is kept, so "Verify" can later tell whether the copy was damaged.
+        let sha = download::hash_file(&app, &part, &task, "Verifying", cancel.clone()).await?;
+        std::fs::rename(&part, &dest)?;
+        Ok(sha)
+    }
+    .await;
+    state.end_task(&task);
+    download::emit_end(&app, &task, result.as_ref().err().map(|e| format!("{e:#}")));
+    let sha = match result {
+        Ok(sha) => sha,
+        Err(e) => {
+            let _ = std::fs::remove_file(&part);
+            return Err(err(e));
+        }
+    };
+    let gb = std::fs::metadata(&dest).map_or(pick.bytes, |m| m.len()) as f64 / 1_073_741_824.0;
+    let round = |x: f64| (x * 10.0).round() / 10.0;
+    let model = models::CatalogModel {
+        id: pick.id.clone(),
+        name: pick.name.clone(),
+        repo: String::new(),
+        quant: Some(hf::quant_of(&format!("{}.gguf", pick.name))),
+        download_gb: round(gb),
+        need_gb: round(gb + hf::OVERHEAD_GB),
+        gpu_score: 0, // never recommended automatically
+        cpu_score: 0,
+        moe: info.experts,
+        vision_score: None,
+        coding_score: None,
+        notes: "Imported from a file on this PC".into(),
+        license: "Not known: check where the file came from".into(),
+        file: None,
+        revision: None,
+        sha256: Some(sha),
+        custom: true,
+        mmproj: None,
+    };
+    if let Err(e) = models::save_custom(&paths, &model) {
+        let _ = std::fs::remove_file(&dest);
+        return Err(err(e));
+    }
+    Ok(Some(model.id))
+}
+
 // ------------------------------------------------------------------ engines
 
 async fn run_engine_install(app: &AppHandle, state: &AppState, id: &str) -> Res<engine::Installed> {
@@ -515,9 +625,9 @@ fn delete_image_model(state: State<AppState>, id: String) -> Res<()> {
         return Err("It is still downloading: cancel the download first.".into());
     }
     images::delete(&paths, &id).map_err(err)?;
-    // If it was the model for creating images, another downloaded one takes over (the best one), so
-    // 🎨 Image keeps working without a visit to Setup.
-    let other = images::catalog().into_iter().filter(|m| images::is_installed(&paths, m)).max_by_key(|m| m.gpu_score).map(|m| m.id);
+    // If it was the model for creating images, another downloaded one takes over (the best one this PC
+    // runs), so 🎨 Image keeps working without a visit to Setup.
+    let other = images::best_installed(&paths, &state.hardware, image_fit_build(&state));
     state.update_settings(|s| {
         if s.image_model.as_deref() == Some(id.as_str()) {
             s.image_model = other.clone();
@@ -667,6 +777,9 @@ async fn create_image(
             }
         };
         let _ = on_event.send(chats::ChatEvent::Started { chat_id: chat.id.clone(), title: chat.title.clone() });
+        // Only one image is made at a time: anything left by one that was cut short (Lychnos closed or
+        // killed meanwhile) goes now, not only at the next start.
+        images::clear_work(&paths);
         let work = paths.folder("images").join(format!("work-{}", attach::new_id().map_err(err)?));
         let started = std::time::Instant::now();
         let made = async {
@@ -1014,7 +1127,12 @@ async fn context_options(state: State<'_, AppState>) -> Res<ContextChoices> {
     let info = match &model {
         Some(m) => {
             let p = models::file_path(&paths, m);
-            Some(tokio::task::spawn_blocking(move || gguf::read(&p)).await.map_err(|e| e.to_string())?.map_err(err)?)
+            let mut info = tokio::task::spawn_blocking(move || gguf::read(&p)).await.map_err(|e| e.to_string())?.map_err(err)?;
+            // The vision add-on is loaded with the model: counted here as at start, so the sizes shown
+            // (and Auto) are the ones the start check will use.
+            let add_on = models::find(&paths, m).filter(|c| models::has_vision(&paths, c)).map(|c| models::mmproj_path(&paths, &c.id));
+            info.file_bytes = info.file_bytes.saturating_add(add_on.and_then(|p| std::fs::metadata(p).ok()).map_or(0, |f| f.len()));
+            Some(info)
         }
         None => None,
     };
@@ -1264,7 +1382,7 @@ async fn pick_attachments(app: AppHandle, state: State<'_, AppState>) -> Res<Att
         .file()
         .add_filter(
             "Documents and images",
-            &["txt", "md", "pdf", "docx", "csv", "json", "png", "jpg", "jpeg", "gif", "webp", "bmp", "html", "xml", "log",
+            &["txt", "md", "pdf", "docx", "xlsx", "pptx", "csv", "json", "png", "jpg", "jpeg", "gif", "webp", "bmp", "html", "xml", "log",
               "py", "rs", "js", "ts", "java", "c", "cpp", "cs", "go", "sql", "yaml", "yml", "toml"],
         )
         .add_filter("All files", &["*"])
@@ -1670,6 +1788,7 @@ pub fn run() {
             hf_lookup,
             uninstall_everything,
             add_custom_model,
+            import_model,
             check_update,
             install_update,
             open_url,

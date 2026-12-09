@@ -16,7 +16,7 @@ use crate::paths::Paths;
 const GB: f64 = 1024.0 * 1024.0 * 1024.0;
 /// Room for the context and working buffers on top of the file itself (same rule as the
 /// built-in list); the exact amount is computed from the file once it is downloaded.
-const OVERHEAD_GB: f64 = 1.5;
+pub const OVERHEAD_GB: f64 = 1.5;
 
 #[derive(Debug, PartialEq)]
 pub struct Link {

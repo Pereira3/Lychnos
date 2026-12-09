@@ -321,6 +321,7 @@ function progressBar(task) {
 function renderSetup() {
   const ov = ui.overview;
   if (!ov) return;
+  renderImport();
   const hw = ov.hardware;
   const engineOk = ov.engines.some((e) => e.installed && e.build.id === ov.settings.engine);
   const modelOk = ov.models.some((m) => m.installed && m.model.id === ov.settings.model);
@@ -390,10 +391,15 @@ function engineItems(list, rec, inUseId, group) {
       <div class="desc">${esc(b.description)}${detail}</div>${e.busy ? `<div class="bar-slot">${progressBar(task)}</div>` : ""}</div>`;
   };
   const shown = list.filter((e) => e.installed || e.busy);
-  const others = list.filter((e) => !shown.includes(e));
-  const more = others.length
+  // Experimental builds are for advanced users: they stay out of the list until asked for.
+  const hidden = list.filter((e) => !shown.includes(e) && e.build.experimental && !ui.showExperimental);
+  const others = list.filter((e) => !shown.includes(e) && !hidden.includes(e));
+  const advanced = hidden.length || (ui.showExperimental && list.some((e) => e.build.experimental))
+    ? `<button class="link-btn" type="button" data-show-experimental>${ui.showExperimental ? "Hide experimental builds" : `Show advanced options (${hidden.length} experimental build${hidden.length === 1 ? "" : "s"})`}</button>`
+    : "";
+  const more = others.length || advanced
     ? `<details class="more-builds" data-builds="${group}" ${ui.openBuilds.has(group) ? "open" : ""}>
-        <summary>${shown.length ? "Other builds" : "All builds"} (${others.length})</summary>${others.map(item).join("")}</details>`
+        <summary>${shown.length ? "Other builds" : "All builds"} (${others.length})</summary>${others.map(item).join("")}${advanced}</details>`
     : "";
   return shown.map(item).join("") + more;
 }
@@ -480,7 +486,8 @@ function renderModelList() {
     else if (m.installed) actions = (x.mmproj && !m.vision ? `<button class="btn small" data-download-model="${x.id}" title="Download the part that lets this model see images">Add image support · ${x.mmproj.downloadGb} GB</button>` : "")
       + (x.sha256 ? `<button class="btn small" data-verify-model="${x.id}" title="Check that the file is undamaged and unchanged since it was downloaded">Verify</button>` : "")
       + `<button class="btn small danger" data-delete-model="${x.id}">Delete</button>`;
-    else actions = `<button class="btn small primary" data-download-model="${x.id}">${m.partialBytes ? "Resume" : "Download"} · ${Math.round((x.downloadGb + (x.mmproj ? x.mmproj.downloadGb : 0)) * 10) / 10} GB</button>`
+    // A model imported from a file (no repository) whose file is gone can only be removed and imported again.
+    else actions = (x.repo ? `<button class="btn small primary" data-download-model="${x.id}">${m.partialBytes ? "Resume" : "Download"} · ${Math.round((x.downloadGb + (x.mmproj ? x.mmproj.downloadGb : 0)) * 10) / 10} GB</button>` : "")
       + (x.custom ? `<button class="btn small danger" data-delete-model="${x.id}">Remove</button>` : "");
     return modelCard({
       tasks: bestAt(x), fit: m.fit, fitNote: m.fitNote, name: x.name, notes: x.notes,
@@ -494,7 +501,7 @@ function renderModelList() {
       status: roles.length ? "Used for: " + roles.join(" · ") : m.installed ? "Downloaded" : "",
       used: roles.length > 0,
       facts: [`Needs ~${x.needGb} GB`, m.partialBytes && !m.busy ? `${gb(m.partialBytes)} already downloaded` : ""],
-      license: x.license ? `<a href="https://huggingface.co/${esc(x.repo)}">${esc(x.license)}</a>` : "",
+      license: !x.license ? "" : x.repo ? `<a href="https://huggingface.co/${esc(x.repo)}">${esc(x.license)}</a>` : esc(x.license),
       actions, progress: m.busy ? progressBar(task) : "",
     });
   }).join("");
@@ -643,13 +650,42 @@ $("#view-setup").addEventListener("click", async (e) => {
     if (d.deleteModel) {
       const m = ui.overview.models.find((x) => x.model.id === d.deleteModel);
       const text = m && m.model.custom
-        ? `Remove ${m.model.name} from Lychnos and delete its file? You can add it again from its Hugging Face link.`
+        ? `Remove ${m.model.name} from Lychnos and delete its file? ${m.model.repo ? "You can add it again from its Hugging Face link." : "Your original file is not touched: you can import it again."}`
         : "Delete this model from the PC? You can download it again later.";
       if (await confirmBox(text)) await call("delete_model", { id: d.deleteModel });
     }
     if (d.hfAdd) await addFromHuggingFace(d.hfRepo, d.hfAdd, t);
   } catch { /* shown by call() */ }
   refresh();
+});
+
+// A model file from this PC: the backend shows the file dialog, copies the file and reports progress.
+$("#import-model").onclick = async () => {
+  $("#import-model").disabled = true;
+  try {
+    const id = await invoke("import_model");
+    if (id) {
+      await refresh();
+      const name = ui.overview?.models.find((m) => m.model.id === id)?.model.name || "The model";
+      toast(`${name} was added to the list. Choose it under “Models for each task” to use it.`);
+    }
+  } catch (err) {
+    if (String(err) !== "Cancelled") toast(String(err), true);
+  } finally {
+    $("#import-model").disabled = false;
+    renderImport();
+  }
+};
+$("#import-cancel").onclick = () => invoke("cancel_task", { task: "import" });
+function renderImport() {
+  $("#import-bar").innerHTML = progressBar("import");
+  $("#import-cancel").classList.toggle("hidden", !ui.progress.import);
+}
+
+document.addEventListener("click", (e) => {
+  if (!e.target.closest?.("[data-show-experimental]")) return;
+  ui.showExperimental = !ui.showExperimental;
+  renderSetup();
 });
 
 async function downloadModel(id, name) {
@@ -1123,8 +1159,12 @@ function renderPending() {
   }), ...placeholders);
   const images = ui.pending.some((a) => a.kind === "image");
   renderImageToggle(); // the hint in the message box (create or edit)
-  if (images && !ui.imageMode && ui.status.phase === "ready" && !ui.status.vision)
+  // Said once for a set of attached pictures, not again each time the list is redrawn (switching chats).
+  const blind = images && !ui.imageMode && ui.status.phase === "ready" && !ui.status.vision;
+  const set = blind ? ui.pending.filter((a) => a.kind === "image").map((a) => a.id).join(",") : "";
+  if (blind && set !== ui.blindTold)
     hint("The current model can't see images. In Setup, under “Models for each task”, choose one for “Reading images”.", true);
+  ui.blindTold = set;
 }
 
 function addAttachments(outcome) {
@@ -1310,7 +1350,11 @@ const input = $("#input");
 const autosize = () => { input.style.height = "auto"; input.style.height = Math.min(input.scrollHeight, 220) + "px"; };
 input.addEventListener("input", autosize);
 input.addEventListener("keydown", (e) => {
-  if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); $("#composer").requestSubmit(); }
+  if (e.key !== "Enter" || e.shiftKey) return;
+  e.preventDefault();
+  // While an answer or image is being made, only the Stop button stops it: Enter (pressed by habit while
+  // writing the next message) does nothing.
+  if (!ui.generating) $("#composer").requestSubmit();
 });
 
 $("#composer").onsubmit = async (e) => {
@@ -1449,7 +1493,9 @@ async function askSwitch(files) {
     $("#switch-yes").textContent = `Switch to ${offer.wanted}`;
     $("#switch-no").textContent = `Keep ${offer.loaded}`;
     bar.classList.remove("hidden");
-    const done = (v) => { bar.classList.add("hidden"); $("#switch-yes").onclick = $("#switch-no").onclick = $("#switch-close").onclick = null; ui.closeSwitch = null; resolve(v); };
+    // The message box is locked while this is open: the keyboard goes to the question, and back after.
+    $("#switch-yes").focus();
+    const done = (v) => { bar.classList.add("hidden"); setTimeout(() => input.focus(), 0); $("#switch-yes").onclick = $("#switch-no").onclick = $("#switch-close").onclick = null; ui.closeSwitch = null; resolve(v); };
     ui.closeSwitch = () => done(null);
     $("#switch-yes").onclick = () => done(false);
     $("#switch-no").onclick = () => done(true);
@@ -1577,7 +1623,8 @@ async function createImage(text) {
       input.value = text;
       autosize();
       // Give the picture back, so nothing is lost.
-      if (source) ui.pending = [source];
+      // (in front of anything attached while the image was being prepared)
+      if (source) ui.pending = [source, ...ui.pending.filter((p) => p.id !== source.id)];
       ui.editSource = edit;
       renderPending();
     } else if (ui.chatId) {

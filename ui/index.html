@@ -53,8 +53,10 @@
           <div id="chats"></div>
         </aside>
         <div class="chat-main">
-          <div id="messages"></div>
-          <button id="to-bottom" class="to-bottom hidden" type="button" title="Go to the latest message" aria-label="Go to the latest message">↓</button>
+          <div class="messages-wrap">
+            <div id="messages"></div>
+            <button id="to-bottom" class="to-bottom hidden" type="button" title="Go to the latest message" aria-label="Go to the latest message">↓</button>
+          </div>
           <div id="lock" class="lock hidden"></div>
           <div id="switch-ask" class="switch-ask hidden" role="dialog" aria-label="Switch model?">
             <span class="text"></span>
@@ -145,7 +147,7 @@
             <p>The buttons under the message box:</p>
             <dl>
               <dt>📎 Attach</dt>
-              <dd>Add text or code files, PDF, Word or images (you can also drop files on the window or paste a screenshot).
+              <dd>Add text or code files, PDF, Word, Excel, PowerPoint or images (you can also drop files on the window or paste a screenshot).
                 <b>Reading images</b> needs a model that can see images: many text models can't. Choose one in
                 Setup → Models for each task → <i>Reading images</i>. Reading an image is different from creating one.</dd>
               <dt>&lt;/&gt; Code</dt>
@@ -216,6 +218,13 @@
                 <button id="hf-go" class="btn" type="submit">Look up</button>
               </form>
               <div id="hf-results"></div>
+              <h3>Add a model file from this PC</h3>
+              <p class="muted small">If you already have a model in GGUF format (a <code>.gguf</code> file), Lychnos copies it into its
+                own folder and adds it to the list; your file is not changed and nothing goes online. A model split into several
+                files (<code>…-00001-of-00003.gguf</code>) is joined into one: keep all the parts in one folder and choose any of them.</p>
+              <div class="import-row"><button id="import-model" class="btn" type="button">Choose a file…</button>
+                <button id="import-cancel" class="btn small hidden" type="button">Cancel</button></div>
+              <div id="import-bar"></div>
             </div>
           </div>
         </div>

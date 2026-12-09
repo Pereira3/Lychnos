@@ -561,7 +561,7 @@ async fn run_tool(
             tool.detail = format!("{e:#}");
             if kind == "search" {
                 // Say so plainly rather than answer as if a search had been done.
-                format!("Error: the web search did not work: {e:#}. Tell the user the search failed and why, then \
+                format!("Error: the web search did not work: {e:#}. Do not search again in this answer. Tell the user the search failed and why, then \
                          answer from your own knowledge only if you can, saying that it may be outdated.")
             } else {
                 format!("Error: {e:#}")

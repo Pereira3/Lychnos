@@ -439,6 +439,10 @@ pub async fn download(
     cancel: Arc<AtomicBool>,
 ) -> Result<()> {
     let m = find(paths, id).ok_or_else(|| anyhow!("unknown model '{id}'"))?;
+    // A model imported from a file on this PC has no place to download from: nothing is requested.
+    if m.repo.is_empty() {
+        bail!("This model was added from a file on this PC and can't be downloaded. Remove it and import the file again.");
+    }
     let task = format!("model:{id}");
     // Already downloaded (e.g. only the vision add-on is missing): keep it.
     if !is_installed(paths, id) {

@@ -298,11 +298,11 @@ async fn process(name: &str, ext: &str, kind: Option<&str>, src: Source, len: u6
             run_sandboxed("image", src, dir, &["image.png", "thumb.png"]).await.with_context(|| format!("{name} could not be read as an image"))?;
             Ok(("image", 0))
         }
-        (Some("pdf"), _) | (Some("zip"), "docx") => {
+        (Some("pdf"), _) | (Some("zip"), "docx" | "xlsx" | "pptx") => {
             if len > MAX_DOC_BYTES {
                 return Err(too_big(MAX_DOC_BYTES));
             }
-            let op = if kind == Some("pdf") { "pdf" } else { "docx" };
+            let op = if kind == Some("pdf") { "pdf" } else if ext == "xlsx" { "xlsx" } else if ext == "pptx" { "pptx" } else { "docx" };
             run_sandboxed(op, src, dir, &["text.txt"]).await.with_context(|| format!("the text of {name} could not be read"))?;
             let chars = fs::read_to_string(dir.join("text.txt"))?.chars().count();
             if chars == 0 {
@@ -336,7 +336,7 @@ async fn process(name: &str, ext: &str, kind: Option<&str>, src: Source, len: u6
         }
         _ if IMAGE_EXT.contains(&ext) => bail!("{name} is not a valid image"),
         _ => bail!(
-            "{name}: this kind of file isn't supported. Lychnos reads text and code files, PDF, Word (.docx) and images \
+            "{name}: this kind of file isn't supported. Lychnos reads text and code files, PDF, Word (.docx), Excel (.xlsx), PowerPoint (.pptx) and images \
              (PNG, JPEG, GIF, WebP, BMP)"
         ),
     }
@@ -526,7 +526,7 @@ async fn run_worker_exe(exe: &Path, op: &str, input: &Path, out_dir: &Path) -> R
         // No sandbox, no reading: the file is refused rather than opened without protection.
         .map_err(|e| {
             anyhow!(
-                "Lychnos couldn't start its protected file reader on this PC ({e:#}), so PDF, Word and image files \
+                "Lychnos couldn't start its protected file reader on this PC ({e:#}), so PDF, Office and image files \
                  can't be attached here; text files still work"
             )
         })?;
@@ -571,6 +571,8 @@ pub fn worker_main(args: &[String]) -> i32 {
                 write_text(out, &text)
             }
             "docx" => write_text(out, &docx_text(input)?),
+            "xlsx" => write_text(out, &xlsx_text(input)?),
+            "pptx" => write_text(out, &pptx_text(input)?),
             // Test builds only: tries what the sandbox must prevent, and writes down what happened.
             #[cfg(debug_assertions)]
             "probe" => {
@@ -579,6 +581,36 @@ pub fn worker_main(args: &[String]) -> i32 {
                 let addr: std::net::SocketAddr = "1.1.1.1:443".parse()?;
                 let network = std::net::TcpStream::connect_timeout(&addr, Duration::from_secs(3)).is_ok();
                 let spawn = std::process::Command::new("cmd").args(["/C", "exit"]).status().is_ok();
+                // More detail for the developer when the network line is not what it should be: which
+                // ports connect, and whether anything actually comes back.
+                let mut detail = String::new();
+                // Public DNS services (1.1.1.1, 9.9.9.9, 8.8.8.8) and ordinary sites (GitHub, a Fastly site,
+                // Microsoft, Wikipedia): security software may treat the two kinds differently.
+                for target in [
+                    "1.1.1.1:443", "1.1.1.1:80", "1.1.1.1:53", "9.9.9.9:443", "8.8.8.8:443", "20.250.119.67:443", "151.101.1.69:443",
+                    "13.107.42.14:443", "185.15.59.224:443", "192.0.2.1:443", "127.0.0.1:135",
+                ] {
+                    use std::io::{Read, Write};
+                    let a: std::net::SocketAddr = target.parse()?;
+                    let got = match std::net::TcpStream::connect_timeout(&a, Duration::from_secs(3)) {
+                        Err(e) => format!("no ({e})"),
+                        Ok(mut s) => {
+                            let _ = s.set_read_timeout(Some(Duration::from_secs(4)));
+                            // On the HTTPS port, the opening of a TLS conversation (a server answers it
+                            // with bytes starting 0x16 or 0x15); elsewhere a plain web request.
+                            let mut hello = vec![0x16, 0x03, 0x01, 0x00, 0x2f, 0x01, 0x00, 0x00, 0x2b, 0x03, 0x03];
+                            hello.extend([7u8; 32]);
+                            hello.extend([0x00, 0x00, 0x02, 0xc0, 0x2f, 0x01, 0x00, 0x00, 0x00]);
+                            let request: &[u8] = if a.port() == 443 { &hello } else { b"GET / HTTP/1.0\r\nHost: one.one.one.one\r\n\r\n" };
+                            let sent = s.write_all(request).is_ok();
+                            let mut buf = [0u8; 64];
+                            let n = s.read(&mut buf).unwrap_or(0);
+                            format!("connected local={:?} sent={sent} received={n} {:?}", s.local_addr().ok(), &buf[..n.min(8)])
+                        }
+                    };
+                    detail.push_str(&format!("{target}: {got}\n"));
+                }
+                fs::write(out.join("probe-detail.txt"), detail)?;
                 fs::write(
                     out.join("probe.txt"),
                     format!("read_outside={read_outside} write_outside={write_outside} network={network} spawn={spawn}"),
@@ -689,6 +721,248 @@ fn docx_xml_to_text(xml: &str) -> String {
     out
 }
 
+/// One file inside an Office document (a zip), as text, read up to a limit so a "zip bomb" can't
+/// expand beyond it.
+fn zip_entry(zip: &mut zip::ZipArchive<fs::File>, name: &str) -> Option<String> {
+    use std::io::Read;
+    let mut xml = String::new();
+    zip.by_name(name).ok()?.take(64 << 20).read_to_string(&mut xml).ok()?;
+    Some(xml)
+}
+
+/// The numbered parts of an Office document in order: `ppt/slides/slide1.xml`, `slide2.xml`, …
+fn numbered_entries(zip: &zip::ZipArchive<fs::File>, prefix: &str) -> Vec<(u32, String)> {
+    let mut list: Vec<(u32, String)> = zip
+        .file_names()
+        .filter_map(|n| {
+            let n = n.ok()?;
+            Some((n.strip_prefix(prefix)?.strip_suffix(".xml")?.parse().ok()?, n.to_string()))
+        })
+        .collect();
+    list.sort();
+    list.truncate(2000);
+    list
+}
+
+/// The text of a PowerPoint presentation, slide by slide.
+fn pptx_text(input: &Path) -> Result<String> {
+    let mut zip = zip::ZipArchive::new(fs::File::open(input)?).context("not a valid PowerPoint presentation")?;
+    let slides = numbered_entries(&zip, "ppt/slides/slide");
+    if slides.is_empty() {
+        bail!("not a PowerPoint presentation");
+    }
+    let mut out = String::new();
+    for (i, (_, name)) in slides.iter().enumerate() {
+        let Some(xml) = zip_entry(&mut zip, name) else {
+            out.push_str(&format!("--- Slide {} ---\n(this slide could not be read)\n", i + 1));
+            continue;
+        };
+        out.push_str(&format!("--- Slide {} ---\n{}\n", i + 1, pptx_xml_to_text(&xml).trim()));
+        if out.len() > 4 * MAX_CHARS {
+            break;
+        }
+    }
+    Ok(out)
+}
+
+fn pptx_xml_to_text(xml: &str) -> String {
+    static TAG: std::sync::LazyLock<regex::Regex> =
+        std::sync::LazyLock::new(|| regex::Regex::new(r"(?s)<a:t\b[^>/]*>([^<]*)</a:t>|</a:p>|<a:br\b[^>]*>").unwrap());
+    let mut out = String::new();
+    for m in TAG.captures_iter(xml) {
+        match m.get(1) {
+            Some(text) => out.push_str(&decode_xml(text.as_str())),
+            None => out.push('\n'),
+        }
+    }
+    out
+}
+
+/// The cells of an Excel workbook, sheet by sheet: one line per row, cells separated by tabs.
+/// Values are what the file stores: for a formula, its last result. Dates are written out as dates.
+fn xlsx_text(input: &Path) -> Result<String> {
+    let mut zip = zip::ZipArchive::new(fs::File::open(input)?).context("not a valid Excel workbook")?;
+    let sheets = numbered_entries(&zip, "xl/worksheets/sheet");
+    if sheets.is_empty() {
+        bail!("not an Excel workbook");
+    }
+    let shared = zip_entry(&mut zip, "xl/sharedStrings.xml").map(|x| xlsx_shared_strings(&x)).unwrap_or_default();
+    let names = zip_entry(&mut zip, "xl/workbook.xml").map(|x| xlsx_sheet_names(&x)).unwrap_or_default();
+    let dates = zip_entry(&mut zip, "xl/styles.xml").map(|x| xlsx_date_styles(&x)).unwrap_or_default();
+    let mut out = String::new();
+    for (i, (_, name)) in sheets.iter().enumerate() {
+        // Sheet names only when they can be matched with certainty (same count, same order).
+        let title = if names.len() == sheets.len() { names[i].clone() } else { format!("Sheet {}", i + 1) };
+        let Some(xml) = zip_entry(&mut zip, name) else {
+            out.push_str(&format!("--- Sheet: {title} ---\n(this sheet could not be read)\n"));
+            continue;
+        };
+        out.push_str(&format!("--- Sheet: {title} ---\n{}\n", xlsx_sheet_to_text(&xml, &shared, &dates).trim_end()));
+        if out.len() > 4 * MAX_CHARS {
+            break;
+        }
+    }
+    Ok(out)
+}
+
+fn xlsx_shared_strings(xml: &str) -> Vec<String> {
+    static ITEM: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"(?s)<si\s*/>|<si(?:\s[^>]*)?>(.*?)</si>").unwrap());
+    static TEXT: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"(?s)<t\b[^>/]*>([^<]*)</t>").unwrap());
+    ITEM.captures_iter(xml)
+        .map(|m| m.get(1).map_or(String::new(), |body| TEXT.captures_iter(body.as_str()).map(|t| decode_xml(&t[1])).collect()))
+        .collect()
+}
+
+fn xlsx_sheet_names(xml: &str) -> Vec<String> {
+    static SHEET: std::sync::LazyLock<regex::Regex> =
+        std::sync::LazyLock::new(|| regex::Regex::new(r#"<sheet\b[^>]*?\bname="([^"]*)""#).unwrap());
+    SHEET.captures_iter(xml).map(|m| decode_xml(&m[1]).replace(['\n', '\r'], " ")).collect()
+}
+
+/// Column of a cell reference: "A1" → 0, "C7" → 2, "AA3" → 26.
+fn xlsx_column(reference: &str) -> Option<usize> {
+    let letters: Vec<u8> = reference.bytes().take_while(u8::is_ascii_uppercase).collect();
+    if letters.is_empty() || letters.len() > 3 {
+        return None;
+    }
+    Some(letters.iter().fold(0usize, |n, b| n * 26 + (b - b'A') as usize + 1) - 1)
+}
+
+/// For each cell style of the workbook, whether it shows a number as a date or time. Excel stores
+/// a date as a plain number (days since 1900); only the style says it is a date.
+fn xlsx_date_styles(xml: &str) -> Vec<bool> {
+    static CUSTOM: std::sync::LazyLock<regex::Regex> =
+        std::sync::LazyLock::new(|| regex::Regex::new(r#"<numFmt\b[^>]*?\bnumFmtId="([0-9]+)"[^>]*?\bformatCode="([^"]*)""#).unwrap());
+    static STYLES: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"(?s)<cellXfs\b[^>]*>(.*?)</cellXfs>").unwrap());
+    static STYLE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r#"<xf\b([^>]*)>"#).unwrap());
+    static FORMAT: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r#"\bnumFmtId="([0-9]+)""#).unwrap());
+    static QUOTED: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r#"&quot;.*?&quot;|"[^"]*"|\[[^\]]*\]|\\."#).unwrap());
+    let custom: std::collections::HashMap<u32, bool> = CUSTOM
+        .captures_iter(xml)
+        .filter_map(|m| {
+            // "[h]:mm" counts hours (a duration), it is not a time of day: left as a number.
+            let lower = m[2].to_lowercase();
+            let elapsed = ["[h", "[m", "[s"].iter().any(|e| lower.contains(e));
+            Some((m[1].parse().ok()?, !elapsed && QUOTED.replace_all(&m[2], "").chars().any(|c| "dmyhsDMYHS".contains(c))))
+        })
+        .collect();
+    let Some(styles) = STYLES.captures(xml) else { return vec![] };
+    STYLE
+        .captures_iter(&styles[1])
+        .take(100_000)
+        .map(|m| {
+            let id: u32 = FORMAT.captures(&m[1]).and_then(|f| f[1].parse().ok()).unwrap_or(0);
+            // Excel's built-in date and time formats, or a custom one that has date or time letters.
+            matches!(id, 14..=22 | 45..=47) || custom.get(&id).copied().unwrap_or(false)
+        })
+        .collect()
+}
+
+/// Excel's number for a date ("46365", "46365.75", "0.5") as text: "2026-12-09", "2026-12-09 18:00", "12:00:00".
+fn xlsx_date(serial: f64) -> Option<String> {
+    if !(0.0..2_958_466.0).contains(&serial) {
+        return None;
+    }
+    let days = serial.floor() as i64;
+    let seconds = ((serial - serial.floor()) * 86_400.0).round() as i64;
+    let (days, seconds) = if seconds >= 86_400 { (days + 1, 0) } else { (days, seconds) };
+    let time = (seconds / 3600, seconds / 60 % 60, seconds % 60);
+    if days == 0 {
+        return Some(format!("{:02}:{:02}:{:02}", time.0, time.1, time.2));
+    }
+    // Excel counts a 29 February 1900 that never existed: from 1 March 1900 on, day 0 of its count is
+    // 1899-12-30; before that (days 1 to 59) it is 1899-12-31, so day 1 is 1900-01-01.
+    let days = if days < 61 { days + 1 } else { days };
+    let z = days - 25_569 + 719_468; // days since 0000-03-01
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let (d, m) = (doy - (153 * mp + 2) / 5 + 1, if mp < 10 { mp + 3 } else { mp - 9 });
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    Some(if seconds == 0 { format!("{y:04}-{m:02}-{d:02}") } else { format!("{y:04}-{m:02}-{d:02} {:02}:{:02}", time.0, time.1) })
+}
+
+/// A number as Excel shows it rather than as it stores it: "19.989999999999998" → "19.99".
+fn xlsx_number(v: &str) -> String {
+    match v.trim().parse::<f64>() {
+        // 15 significant digits, as Excel keeps (very small and very large numbers are left as stored).
+        Ok(x) if v.trim().len() > 15 && x.is_finite() && (1e-9..1e15).contains(&x.abs()) => {
+            let digits = 15 - (x.abs().log10().floor() as i32 + 1);
+            let p = 10f64.powi(digits);
+            format!("{}", (x * p).round() / p)
+        }
+        _ => decode_xml(v),
+    }
+}
+
+fn xlsx_sheet_to_text(xml: &str, shared: &[String], dates: &[bool]) -> String {
+    static TOKEN: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?s)</row>|<c\b([^>]*?)(/?)>|<v\b[^>/]*>([^<]*)</v>|<t\b[^>/]*>([^<]*)</t>").unwrap()
+    });
+    static REF: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r#"\br="([A-Z]+)[0-9]+""#).unwrap());
+    static KIND: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r#"\bt="([a-zA-Z]+)""#).unwrap());
+    static STYLE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r#"\bs="([0-9]+)""#).unwrap());
+    // A cell's text may not contain the separators of the table it is shown in.
+    let clean = |s: String| s.replace(['\t', '\n', '\r'], " ");
+    let mut out = String::new();
+    let mut row: Vec<String> = Vec::new();
+    let (mut column, mut kind, mut date) = (0usize, String::new(), false);
+    for m in TOKEN.captures_iter(xml) {
+        if let Some(attrs) = m.get(1) {
+            // A new cell: its column (cells without a value are left out of the file) and its type.
+            column = REF.captures(attrs.as_str()).and_then(|c| xlsx_column(&c[1])).unwrap_or(row.len());
+            kind = KIND.captures(attrs.as_str()).map_or(String::new(), |c| c[1].to_string());
+            date = STYLE.captures(attrs.as_str()).and_then(|c| c[1].parse::<usize>().ok()).and_then(|i| dates.get(i)).copied().unwrap_or(false);
+        } else if let Some(v) = m.get(3) {
+            let v = v.as_str();
+            let text = match kind.as_str() {
+                "s" => v.trim().parse::<usize>().ok().and_then(|i| shared.get(i)).cloned().unwrap_or_default(),
+                "b" => if v.trim() == "1" { "TRUE".into() } else { "FALSE".into() },
+                "" | "n" => v.trim().parse().ok().filter(|_| date).and_then(xlsx_date).unwrap_or_else(|| xlsx_number(v)),
+                _ => decode_xml(v),
+            };
+            set_cell(&mut row, column, clean(text));
+        } else if let Some(t) = m.get(4) {
+            // Text written in the cell itself (not in the shared list).
+            if kind == "inlineStr" {
+                set_cell(&mut row, column, clean(decode_xml(t.as_str())));
+            }
+        } else {
+            // End of the row.
+            if row.iter().any(|c| !c.is_empty()) {
+                out.push_str(row.join("\t").trim_end_matches('\t'));
+                out.push('\n');
+            }
+            row.clear();
+            // Enough for any model's context: stop before a huge (or hostile) sheet fills the memory.
+            if out.len() > 4 * MAX_CHARS {
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// Excel's own limits: 16,384 columns, and 32,767 characters in a cell.
+const XLSX_COLUMNS: usize = 16_384;
+const XLSX_CELL_CHARS: usize = 32_767;
+
+/// Adds text to a cell of the row (a cell's text can come in several pieces). Cells beyond Excel's
+/// last column are left out, and a cell holds no more than Excel allows.
+fn set_cell(row: &mut Vec<String>, column: usize, text: String) {
+    if column >= XLSX_COLUMNS {
+        return;
+    }
+    if row.len() <= column {
+        row.resize(column + 1, String::new());
+    }
+    let cell = &mut row[column];
+    let room = XLSX_CELL_CHARS.saturating_sub(cell.chars().count());
+    cell.extend(text.chars().take(room));
+}
+
 fn decode_xml(s: &str) -> String {
     s.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&apos;", "'").replace("&amp;", "&")
 }
@@ -724,6 +998,94 @@ mod tests {
     fn word_text() {
         let xml = r#"<w:document><w:body><w:p><w:r><w:t>Hello &amp; </w:t></w:r><w:r><w:t xml:space="preserve">world</w:t></w:r></w:p><w:p><w:r><w:tab/><w:t>Second</w:t><w:br/><w:t>line</w:t></w:r></w:p><w:p><w:r><w:t/></w:r></w:p></w:body></w:document>"#;
         assert_eq!(docx_xml_to_text(xml), "Hello & world\n\tSecond\nline\n\n");
+    }
+
+    #[test]
+    fn excel_and_powerpoint_text() {
+        let shared = xlsx_shared_strings(r#"<sst><si><t>Name</t></si><si><r><t>To</t></r><r><t xml:space="preserve">tal &amp; tax</t></r></si><si/><si><t>Ann</t></si></sst>"#);
+        assert_eq!(shared, ["Name", "Total & tax", "", "Ann"]);
+        let sheet = r#"<worksheet><sheetData>
+            <row r="1"><c r="A1" t="s"><v>0</v></c><c r="C1" t="s"><v>1</v></c></row>
+            <row r="2"><c r="A2" t="s"><v>3</v></c><c r="B2" s="4"/><c r="C2"><v>12.5</v><f>SUM(X)</f></c><c r="D2" t="b"><v>1</v></c></row>
+            <row r="3"><c r="B3" t="inlineStr"><is><t>in	line</t></is></c><c r="C3" t="str"><f>A1&amp;"x"</f><v>a&lt;b</v></c><c r="E3" t="s"><v>99</v></c></row>
+            <row r="4"><c r="A4" s="1"/></row>
+        </sheetData></worksheet>"#;
+        assert_eq!(xlsx_sheet_to_text(sheet, &shared, &[]), "Name\t\tTotal & tax\nAnn\t\t12.5\tTRUE\n\tin line\ta<b\n");
+        // Dates are numbers with a date style; long stored numbers are shown as Excel shows them.
+        let styles = xlsx_date_styles(r##"<styleSheet><numFmts><numFmt numFmtId="164" formatCode="yyyy\-mm\-dd"/><numFmt numFmtId="165" formatCode="#,##0.00\ &quot;days&quot;"/><numFmt numFmtId="166" formatCode="[$-816]0.0"/></numFmts>
+            <cellStyleXfs><xf numFmtId="14"/></cellStyleXfs><cellXfs count="5"><xf numFmtId="0"/><xf numFmtId="14" applyNumberFormat="1"/><xf numFmtId="164"/><xf numFmtId="165"/><xf numFmtId="166"/></cellXfs></styleSheet>"##);
+        assert_eq!(styles, [false, true, true, false, false]);
+        let sheet = r#"<row><c r="A1" s="1"><v>46365</v></c><c r="B1" s="2"><v>46365.75</v></c><c r="C1" s="1"><v>0.5</v></c><c r="D1" s="3"><v>46365</v></c><c r="E1"><v>19.989999999999998</v></c><c r="F1" s="9"><v>7</v></c></row>"#;
+        assert_eq!(xlsx_sheet_to_text(sheet, &shared, &styles), "2026-12-09\t2026-12-09 18:00\t12:00:00\t46365\t19.99\t7\n");
+        assert_eq!(
+            [xlsx_date(1.0), xlsx_date(59.0), xlsx_date(61.0), xlsx_date(36526.0), xlsx_date(-1.0), xlsx_date(f64::NAN)],
+            [Some("1900-01-01".into()), Some("1900-02-28".into()), Some("1900-03-01".into()), Some("2000-01-01".into()), None, None]
+        );
+        assert_eq!(
+            [xlsx_number("0.30000000000000004"), xlsx_number("123456789012345680"), xlsx_number("42"), xlsx_number("1.5E-7"), xlsx_number("1.2345678901234567E-20"), xlsx_number("0.0000000000000000")],
+            ["0.3", "123456789012345680", "42", "1.5E-7", "1.2345678901234567E-20", "0.0000000000000000"]
+        );
+        // A duration format is not a date; a hostile sheet can't fill the memory; far columns are left out.
+        assert_eq!(xlsx_date_styles(r#"<numFmts><numFmt numFmtId="170" formatCode="[h]:mm:ss"/></numFmts><cellXfs><xf numFmtId="170"/></cellXfs>"#), [false]);
+        let long = vec!["x".repeat(1_000_000)];
+        let hostile = r#"<row><c r="A1" t="s"><v>0</v></c><c r="B1" t="s"><v>0</v></c></row>"#.repeat(500);
+        let text = xlsx_sheet_to_text(&hostile, &long, &[]);
+        assert!(text.len() <= 4 * MAX_CHARS + 2 * 4 * XLSX_CELL_CHARS + 16, "{}", text.len());
+        assert_eq!(xlsx_sheet_to_text(r#"<row><c r="XFD1"><v>1</v></c><c r="XFE1"><v>2</v></c><c r="ZZZ1"><v>3</v></c></row>"#, &[], &[]).trim_start_matches('\t'), "1\n");
+        let pieces = format!(r#"<row><c r="A1" t="inlineStr"><is>{}</is></c></row>"#, "<t>ab</t>".repeat(40_000));
+        assert_eq!(xlsx_sheet_to_text(&pieces, &[], &[]).trim_end().chars().count(), XLSX_CELL_CHARS);
+        assert_eq!(xlsx_sheet_names(r#"<workbook><sheets><sheet name="Q1 &amp; Q2" sheetId="1" r:id="rId1"/><sheet state="hidden" name="Data" sheetId="2"/></sheets></workbook>"#), ["Q1 & Q2", "Data"]);
+        assert_eq!([xlsx_column("A1"), xlsx_column("C7"), xlsx_column("AA3"), xlsx_column("7")], [Some(0), Some(2), Some(26), None]);
+
+        let slide = r#"<p:sld><p:txBody><a:p><a:r><a:t>Title &amp; </a:t></a:r><a:r><a:t>more</a:t></a:r></a:p><a:p><a:r><a:t>Line</a:t></a:r><a:br/><a:r><a:t>two</a:t></a:r></a:p><a:p><a:endParaRPr/></a:p></p:txBody></p:sld>"#;
+        assert_eq!(pptx_xml_to_text(slide), "Title & more\nLine\ntwo\n\n");
+    }
+
+    /// Writes a small workbook and a small presentation as real files and reads them back.
+    #[test]
+    fn excel_and_powerpoint_files() {
+        use std::io::Write;
+        let dir = std::env::temp_dir().join(format!("lychnos-office-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let make = |name: &str, entries: &[(&str, &str)]| {
+            let path = dir.join(name);
+            let mut zip = zip::ZipWriter::new(fs::File::create(&path).unwrap());
+            for (entry, body) in entries {
+                zip.start_file(*entry, zip::write::SimpleFileOptions::default()).unwrap();
+                zip.write_all(body.as_bytes()).unwrap();
+            }
+            zip.finish().unwrap();
+            path
+        };
+        let book = make("book.xlsx", &[
+            ("xl/workbook.xml", r#"<workbook><sheets><sheet name="First" sheetId="1"/><sheet name="Second" sheetId="2"/></sheets></workbook>"#),
+            ("xl/sharedStrings.xml", "<sst><si><t>Hello</t></si></sst>"),
+            ("xl/worksheets/sheet2.xml", r#"<worksheet><sheetData><row><c r="A1"><v>2</v></c></row></sheetData></worksheet>"#),
+            ("xl/worksheets/sheet1.xml", r#"<worksheet><sheetData><row><c r="A1" t="s"><v>0</v></c><c r="B1"><v>1</v></c></row></sheetData></worksheet>"#),
+        ]);
+        assert_eq!(xlsx_text(&book).unwrap(), "--- Sheet: First ---\nHello\t1\n--- Sheet: Second ---\n2\n");
+        let deck = make("deck.pptx", &[
+            ("ppt/slides/slide10.xml", "<p:sld><a:p><a:r><a:t>Ten</a:t></a:r></a:p></p:sld>"),
+            ("ppt/slides/slide2.xml", "<p:sld><a:p><a:r><a:t>Two</a:t></a:r></a:p></p:sld>"),
+            ("ppt/slides/_rels/slide2.xml.rels", "<x/>"),
+        ]);
+        assert_eq!(pptx_text(&deck).unwrap(), "--- Slide 1 ---\nTwo\n--- Slide 2 ---\nTen\n");
+        // A Word file given as a workbook, and the other way round, is refused, not misread.
+        assert!(xlsx_text(&deck).is_err());
+        assert!(pptx_text(&book).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Files saved by Excel and PowerPoint themselves, given by the developer:
+    /// `LYCHNOS_TEST_XLSX=book.xlsx LYCHNOS_TEST_PPTX=deck.pptx cargo test real_office -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn real_office_files() {
+        for (var, read) in [("LYCHNOS_TEST_XLSX", xlsx_text as fn(&Path) -> Result<String>), ("LYCHNOS_TEST_PPTX", pptx_text)] {
+            let path = std::env::var(var).expect("set the variable to a file");
+            println!("{var}:\n{}", read(Path::new(&path)).unwrap());
+        }
     }
 
     /// Pending → committed → what the model receives (documents fenced, images only for vision models).
@@ -776,6 +1138,18 @@ mod tests {
 not really").unwrap();
         let e = rt.block_on(run_worker_exe(&exe, "pdf", &tmp.join("bad.pdf"), &tmp)).unwrap_err();
         println!("broken PDF: {e:#}");
+        // Excel and PowerPoint files saved by Office itself, when the developer provides them (see
+        // `real_office_files`): read by the sandboxed helper, as in the app.
+        for (var, op, expect) in [("LYCHNOS_TEST_XLSX", "xlsx", "--- Sheet: "), ("LYCHNOS_TEST_PPTX", "pptx", "--- Slide 1 ---")] {
+            let Ok(path) = std::env::var(var) else { continue };
+            let input = tmp.join(format!("in.{op}"));
+            fs::copy(path, &input).unwrap();
+            let _ = fs::remove_file(tmp.join("text.txt"));
+            rt.block_on(run_worker_exe(&exe, op, &input, &tmp)).unwrap();
+            let text = fs::read_to_string(tmp.join("text.txt")).unwrap();
+            println!("{op} in the sandbox: {} characters", text.chars().count());
+            assert!(text.starts_with(expect), "{text}");
+        }
         // The sandbox: no reading or writing outside its folder, no network, no other programs.
         // (A separate folder: the one above was given to the sandbox for the runs before.)
         let fresh = std::env::temp_dir().join("lychnos-sandbox-test");
@@ -786,6 +1160,7 @@ not really").unwrap();
         rt.block_on(run_worker_exe(&exe, "probe", &fresh.join("secret.txt"), &work)).unwrap();
         let probe = fs::read_to_string(work.join("probe.txt")).unwrap();
         println!("sandbox probe: {probe}");
+        println!("{}", fs::read_to_string(work.join("probe-detail.txt")).unwrap_or_default());
         assert_eq!(probe, "read_outside=false write_outside=false network=false spawn=false");
         assert!(!fresh.join("probe-escape.txt").exists());
         let _ = fs::remove_dir_all(&fresh);

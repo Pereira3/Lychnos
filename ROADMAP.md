@@ -7,18 +7,108 @@ What is still to do, **most important first**. Finished work, and the decisions 
 
 | # | What | Status |
 |---|---|---|
-| 1 | **Coding coworker**: agent mode for a project folder (phase 5) | Next |
-| 2 | Release follow-ups: clean-PC install test, code signing | Open |
-| 3 | Improvements to what exists: models, attachments, images, web search, engines | Open |
-| 4 | Security follow-ups (residual risks) | Open |
-| 5 | MCP tools: local files, other apps (phase 4b) | On hold (not considered for now) |
+| 1 | Improvements to what exists: models, attachments, images, web search, engines | Now |
+| 2 | Security follow-ups (residual risks) | Open |
+| 3 | Release follow-ups (code signing is not planned: it costs money) | Open |
+| 4 | **Coding coworker**: agent mode for a project folder (phase 5) | After 1 to 3 |
+| 5 | MCP tools: local files, other apps (phase 4b) | Planned, low priority: shortly before other platforms |
 | 6 | Other platforms: **Linux**, **macOS**, **phones (Android first)** | Later |
 
 See also **Known limitations** at the end.
 
 ---
 
-## 1. Coding coworker (agent mode for a project folder) — top priority
+## 1. Improvements to what exists — now
+
+### Models and memory
+- Models **split into several files** (`-00001-of-0000N`) can be imported from the PC, but not yet downloaded
+  from a Hugging Face link (download the parts, then import them). Repositories that need a Hugging Face login
+  (gated). An import that is interrupted by a crash can leave an unfinished `local-….gguf.part` in the models
+  folder; it is removed at the next start.
+- Context: estimate for discrete GPUs using *free* VRAM (DXGI `QueryVideoMemoryInfo`) instead of total; a
+  quantized KV cache option (`--cache-type-k q8_0`) to halve its memory; warn during a chat when the conversation
+  approaches the context limit.
+- Load mode: llama.cpp's `--load-mode dio` loaded fastest in the 2026-12-06 measurements; make it the default once
+  Lychnos detects the engine version (older builds don't have the flag).
+- Model roles: only one text model is loaded at a time (Lychnos asks before an optional switch, and the chat model
+  stays loaded during image creation when both fit). Option: keep two text models loaded when memory clearly allows.
+- Demand ratings use the graphics card's *total* memory; measure the image models' memory on a discrete GPU too
+  (they were measured on a built-in GPU) to refine their ratings.
+- **Try the ratings on real PCs with a graphics card of their own.** The rules for those PCs (and for PCs with
+  little memory) are only tested with simulated hardware: automated tests sweep many combinations of memory, card
+  and model size and check that the ratings never contradict themselves or the memory check, but the thresholds
+  themselves (what counts as low, medium or high demand, and how fast a model shared between card and processor
+  really is) were measured on one PC with a built-in GPU. Adjust them after trying an NVIDIA and an AMD card.
+
+### Attachments
+- OpenDocument (.odt, .ods, .odp); old Office formats (.doc, .xls, .ppt). In Excel files, charts and pictures
+  are not read, and a workbook made on a Mac with the 1904 date system shows dates four years early.
+- Scanned PDFs (pictures only): OCR, or render pages as images for a vision model.
+- Choosing which pages of a long PDF to send; images inside documents.
+
+### Creating images
+- Keep the image model loaded between images (`sd-server`, with the same port/key protections as the chat engine)
+  if reloading for each image proves too slow.
+- Editing: a higher-quality editing model for large graphics cards (e.g. Qwen-Image-Edit, ~20 GB); painting a mask
+  to change only part of a picture (`--mask`); several reference pictures at once (FLUX.2 supports it).
+
+### Engines
+- Experimental builds (ROCm, SYCL, OpenVINO) are offered but never recommended. Benchmark them against Vulkan on
+  the same model (tokens/second, load time, stability) and promote any that are clearly better.
+
+### Web search
+- DuckDuckGo's no-key page has unpublished limits (many searches in a few minutes trigger a temporary block).
+  Lychnos now spaces its searches and leaves DuckDuckGo alone for five minutes after a block;
+  Brave Search and SearXNG are the alternatives. Consider bundling an easy SearXNG option; a second no-key provider
+  (e.g. Mojeek) only if its terms allow this use. **No automatic fallback** between providers (decided 2026-12-06).
+- Pages that need JavaScript to show content return little text.
+- Past turns' web results are not resent to the model in later messages (only the final answers are), to save
+  context.
+
+## 2. Security follow-ups
+- **The file reader's sandbox: make "no network" hold whatever else is installed (found 2026-12-09).**
+  **This only concerns some PCs that run security software which redirects certain connections** (typically
+  company PCs); on other PCs Windows blocks every connection from the sandbox, as designed. On one such PC, the
+  developer check (`cargo test --lib -- --ignored helper_process`) showed that, from inside the sandbox, the
+  HTTPS port of three public DNS services (1.1.1.1, 9.9.9.9, 8.8.8.8) connected and answered, most likely
+  through a program on the PC that redirects DNS-over-HTTPS before Windows' check. Ordinary websites, other
+  ports, reading files and starting programs were all refused. It matters only if a hostile file takes control
+  of the reader. To do: start the helper so that it cannot open any connection at all (e.g. a restricted token,
+  or a "less privileged" AppContainer that cannot open the network device), and prove it on a PC that shows the
+  gap. Note: the developer check itself makes a few connection attempts to outside addresses, which security
+  software can log; run it only where that is acceptable.
+- **Keeping the image model loaded (`sd-server`) is a security decision, not just speed.** Unlike `sd-cli`
+  (which opens no port), the server listens on a local port, has a built-in web page, writes previews to an
+  output folder and has download options. It can be given a key file and `127.0.0.1` only, but it should come
+  after the Windows-level network block for the engines, with its own review.
+- **Residual risks** (documented, no simple fix): engine downloads trust llama.cpp's and stable-diffusion.cpp's
+  GitHub releases (the fingerprint comes from the same place); a malicious model file is the strongest remaining
+  route for user-added models; `latest.json` itself is unsigned (someone with repo write access could point
+  "latest" at an older signed release: delete releases with known vulnerabilities); Windows/WebView2 crash dumps
+  follow Windows' diagnostic settings; web pages can detect that an engine is running on localhost (but can't use
+  it).
+- **Block the engines from the network at the Windows level.** Today the image engine makes no connections
+  because Lychnos never passes the options for its optional downloader / remote offloading, and tokens and proxy
+  settings are not passed on (tested); the chat engine only listens on 127.0.0.1. A Windows-enforced block (for
+  example running the image engine in an AppContainer without network capability, as the attachment reader
+  already is) would make this hold even if a future engine version changed its behaviour. Needs care: the GPU
+  drivers must still work inside the container. Also re-check the engine's options whenever its version is updated.
+- Build unsigned and sign in a separate CI step (so dependency build scripts never see the signing key).
+- Optionally re-verify the engine files at start (today: the data folder is kept where only the user can write).
+- The image engine's memory cap only counts its own private memory (not mapped files or shared GPU memory); the
+  check before each image is the main protection. Revisit if Windows offers a better limit.
+
+## 3. Release and distribution
+- Test reading images in the release build (the in-app update itself was verified with 0.1.1).
+- **Code signing: not planned** (decided 2026-12-09). It needs a paid certificate and Lychnos stays free of
+  costs, so the installer keeps showing Windows' SmartScreen warning; the README says how to get past it.
+  The only route left open is a free one for open-source projects (e.g. SignPath Foundation), if it is ever
+  worth the application.
+- Windows may keep showing an old icon for pinned/desktop shortcuts after an update (icon cache).
+- Update check for engine builds (today: remove and reinstall an engine in Setup to get the latest version).
+
+## 4. Coding coworker (agent mode for a project folder)
+- **When (decided 2026-12-09):** after what already exists is fixed and improved (sections 1 to 3), not before.
 - **Goal:** Lychnos helps develop code in a folder the user chooses as the project's repository.
 - **Today (0.1.1):** `</> Code` only makes a chat a *coding chat*: it is answered by the coding model (Setup →
   Models for each task) with coding instructions (complete code blocks, which file a change goes in, ask for
@@ -45,79 +135,26 @@ See also **Known limitations** at the end.
   expectations and keep the user in control of every change.
 - Builds on the web-search tool loop (`chats.rs`), model roles (the coding model) and coding chats.
 
-## 2. Release and distribution
-- Test reading images in the release build (the in-app update itself was verified with 0.1.1).
-- Test the installer on a clean PC (also one without WebView2, e.g. an older Windows 10).
-- **Code signing** for the installer (removes the SmartScreen warning). Needs a paid certificate (~€100–400/year)
-  or a free option for open-source projects (e.g. SignPath Foundation); revisit when distributing widely.
-- Windows may keep showing an old icon for pinned/desktop shortcuts after an update (icon cache).
-- Update check for engine builds (today: remove and reinstall an engine in Setup to get the latest version).
-
-## 3. Improvements to what exists
-
-### Models and memory
-- Import a `.gguf` file already on the PC; models **split into several files** (`-00001-of-0000N`); repositories
-  that need a Hugging Face login (gated).
-- Context: estimate for discrete GPUs using *free* VRAM (DXGI `QueryVideoMemoryInfo`) instead of total; a
-  quantized KV cache option (`--cache-type-k q8_0`) to halve its memory; warn during a chat when the conversation
-  approaches the context limit.
-- Load mode: llama.cpp's `--load-mode dio` loaded fastest in the 2026-12-06 measurements; make it the default once
-  Lychnos detects the engine version (older builds don't have the flag).
-- Model roles: only one text model is loaded at a time (Lychnos asks before an optional switch, and the chat model
-  stays loaded during image creation when both fit). Option: keep two text models loaded when memory clearly allows.
-- Demand ratings use the graphics card's *total* memory; measure the image models' memory on a discrete GPU too
-  (they were measured on a built-in GPU) to refine their ratings.
-- **Try the ratings on real PCs with a graphics card of their own.** The rules for those PCs (and for PCs with
-  little memory) are only tested with simulated hardware: automated tests sweep many combinations of memory, card
-  and model size and check that the ratings never contradict themselves or the memory check, but the thresholds
-  themselves (what counts as low, medium or high demand, and how fast a model shared between card and processor
-  really is) were measured on one PC with a built-in GPU. Adjust them after trying an NVIDIA and an AMD card.
-
-### Attachments
-- Spreadsheets (.xlsx), presentations (.pptx), OpenDocument.
-- Scanned PDFs (pictures only): OCR, or render pages as images for a vision model.
-- Choosing which pages of a long PDF to send; images inside documents.
-
-### Creating images
-- Keep the image model loaded between images (`sd-server`, with the same port/key protections as the chat engine)
-  if reloading for each image proves too slow.
-- Editing: a higher-quality editing model for large graphics cards (e.g. Qwen-Image-Edit, ~20 GB); painting a mask
-  to change only part of a picture (`--mask`); several reference pictures at once (FLUX.2 supports it).
-
-### Engines
-- Experimental builds (ROCm, SYCL, OpenVINO) are offered but never recommended. Benchmark them against Vulkan on
-  the same model (tokens/second, load time, stability) and promote any that are clearly better.
-- Option: hide experimental builds behind a "Show advanced options" switch.
-
-### Web search
-- DuckDuckGo's no-key page has unpublished limits (many searches in a few minutes trigger a temporary block);
-  Brave Search and SearXNG are the alternatives. Consider bundling an easy SearXNG option; a second no-key provider
-  (e.g. Mojeek) only if its terms allow this use. **No automatic fallback** between providers (decided 2026-12-06).
-- Pages that need JavaScript to show content return little text.
-- Past turns' web results are not resent to the model in later messages (only the final answers are), to save
-  context.
-
-## 4. Security follow-ups
-- **Residual risks** (documented, no simple fix): engine downloads trust llama.cpp's and stable-diffusion.cpp's
-  GitHub releases (the fingerprint comes from the same place); a malicious model file is the strongest remaining
-  route for user-added models; `latest.json` itself is unsigned (someone with repo write access could point
-  "latest" at an older signed release: delete releases with known vulnerabilities); Windows/WebView2 crash dumps
-  follow Windows' diagnostic settings; web pages can detect that an engine is running on localhost (but can't use
-  it).
-- **Block the engines from the network at the Windows level.** Today the image engine makes no connections
-  because Lychnos never passes the options for its optional downloader / remote offloading, and tokens and proxy
-  settings are not passed on (tested); the chat engine only listens on 127.0.0.1. A Windows-enforced block (for
-  example running the image engine in an AppContainer without network capability, as the attachment reader
-  already is) would make this hold even if a future engine version changed its behaviour. Needs care: the GPU
-  drivers must still work inside the container. Also re-check the engine's options whenever its version is updated.
-- Build unsigned and sign in a separate CI step (so dependency build scripts never see the signing key).
-- Optionally re-verify the engine files at start (today: the data folder is kept where only the user can write).
-- The image engine's memory cap only counts its own private memory (not mapped files or shared GPU memory); the
-  check before each image is the main protection. Revisit if Windows offers a better limit.
-
-## 5. MCP tools (phase 4b) — on hold
-- Connect Lychnos to local tools and other apps through MCP servers. Not considered for now (decided 2026-12-06);
-  if revisited, the same least-privilege rule as the coding coworker applies.
+## 5. MCP tools (phase 4b) — planned, low priority
+- **What:** connect Lychnos to local tools and other apps through MCP servers (small separate programs that offer
+  the AI "tools": files in a folder, Git, notes, calendars, databases…), instead of building every ability in.
+- **When (decided 2026-12-09, replacing "on hold" of 2026-12-06):** not a priority. After the coding coworker and
+  the items above, and **shortly before the work on other platforms** (section 6), never after it.
+- **Condition: security and privacy come first.** It is only added if these hold:
+  - Nothing is connected by default. Each server is added by the user, who sees what program will run and what it
+    may reach (which folder, which account).
+  - Least privilege per server: only the folders and tools the user allowed; a sandbox where Windows allows it
+    (as for the attachment reader); no access to Lychnos's own data folder.
+  - Approval before anything that changes data or leaves the PC (write, delete, send), shown in plain words; reading
+    can be allowed per server.
+  - Clear privacy labelling: a server that goes online is marked as such, and the "everything stays on this PC"
+    statement says exactly what a connected server changes.
+  - What a tool returns is untrusted text, treated like a web page (the prompt-injection defences in
+    `untrusted.rs`): it can't give the AI instructions or trigger other tools on its own.
+  - No server is downloaded or updated by Lychnos without the user asking; pinned versions.
+  - An independent security review before release.
+- Builds on the coding coworker's permission and approval screens and on the web-search tool loop (`chats.rs`).
+- Caveat: local models choose tools and arguments less reliably than large cloud models; few tools at a time.
 
 ## 6. Other platforms — lowest priority
 

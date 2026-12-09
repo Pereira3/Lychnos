@@ -103,7 +103,7 @@ memory: image models and "MoE" text models (e.g. 30B-A3B) still run well that wa
 
 ### Attaching files and images
 
-Up to 10 files per message: text and code files, PDF, Word (.docx), and images (PNG, JPEG, GIF, WebP, BMP).
+Up to 10 files per message: text and code files, PDF, Word (.docx), Excel (.xlsx), PowerPoint (.pptx), and images (PNG, JPEG, GIF, WebP, BMP).
 - Images need a model that can read images (Setup → Models for each task → **Reading images**).
 - Documents are turned into text; scanned PDFs (pictures only) can't be read, attach the pages as images instead.
 - Lychnos keeps only what it read, in the chat's own folder: images are resized and saved again (which removes
@@ -116,7 +116,7 @@ Up to 10 files per message: text and code files, PDF, Word (.docx), and images (
 
 1. **Setup → AI engines → Image engine:** click **Install recommended** (a separate engine, stable-diffusion.cpp).
 2. **Setup → Models:** download an image model (filter **Creating images**). **Z-Image Turbo** gives the best new
-   pictures; **FLUX.2 [klein] 4B** creates and also **edits** pictures; **Stable Diffusion 1.5** is small, for PCs
+   pictures; **FLUX.2 [klein] 4B** creates and also **edits** pictures (it also comes in a smaller file for PCs with less memory); **Stable Diffusion 1.5** is small, for PCs
    with little memory.
 3. In a chat, turn on **🎨 Image**, choose **Square**, **Wide** or **Tall**, describe the picture and press Send.
    Progress shows each step; **Stop** cancels. Click a created image to open it in your image viewer.
@@ -153,7 +153,14 @@ The model then appears in your list ("Added by you") and works like the built-in
 resume, fingerprint verification, memory and context safeguards. **Remove** takes it off the list and deletes it.
 
 Not supported yet: models that require logging in to Hugging Face (e.g. Meta's own Llama repositories; use a
-GGUF copy by another publisher instead), and very large models split into several files.
+GGUF copy by another publisher instead), and downloading very large models split into several files (you can
+download the parts yourself and import them, see below).
+
+**A model file you already have:** Setup → Models → **Add a model file from this PC** → **Choose a file…** and pick
+the `.gguf` file. Lychnos copies it into its own folder (your file is not changed, nothing goes online) and adds it
+to the list. For a model split into several files (`…-00001-of-00003.gguf`), keep all parts in one folder and
+choose any of them; joining needs an AI engine installed. The license of an imported file is not known to Lychnos:
+check where you got it.
 Each model has its own license, shown when you look it up.
 
 ### Web search (optional)
@@ -260,7 +267,7 @@ Things to be aware of with web search on:
 - The engines ignore any `LLAMA_*` / `GGML_*` / `SD_*` settings made on the PC for other llama.cpp or
   stable-diffusion.cpp programs, so they can't silently reconfigure them. Hugging Face tokens (`HF_*`) and proxy
   settings on the PC are not passed to them either.
-- **Attached files** (PDF, Word, images) are opened only by a separate helper running in a Windows sandbox
+- **Attached files** (PDF, Word, Excel, PowerPoint, images) are opened only by a separate helper running in a Windows sandbox
   (AppContainer) with no network, no access to your files and no permission to start programs, plus time and
   memory limits. A malformed or hostile file can't reach your data or crash Lychnos. If the sandbox can't be
   created, these files are refused (plain text files still work). Document text is shown to the AI as untrusted,

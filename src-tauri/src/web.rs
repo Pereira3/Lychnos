@@ -158,12 +158,54 @@ pub async fn search(s: &Settings, query: &str) -> Result<(Vec<SearchResult>, &'s
     Ok((results, p))
 }
 
+/// How long Lychnos leaves DuckDuckGo alone after it blocked a search. Asking again during a block
+/// keeps it going, so searches in that time are answered here, without a request.
+const DDG_PAUSE: Duration = Duration::from_secs(5 * 60);
+/// The least time between two searches sent to DuckDuckGo: a model that searches several times for
+/// one answer otherwise sends them within a second, which is what triggers the block.
+const DDG_SPACING: Duration = Duration::from_millis(2500);
+
+/// DuckDuckGo's block and pacing: when searching may start again, and when the last search was sent.
+#[derive(Default)]
+struct Pacing {
+    blocked_until: Option<std::time::Instant>,
+    last_sent: Option<std::time::Instant>,
+}
+static DDG: LazyLock<std::sync::Mutex<Pacing>> = LazyLock::new(Default::default);
+
+impl Pacing {
+    /// A search wants to go out at `now`: refused while blocked; otherwise how long it must wait
+    /// first (the slot is reserved, so searches started together go out one after another).
+    fn next(&mut self, now: std::time::Instant) -> Result<Duration> {
+        if let Some(until) = self.blocked_until.filter(|u| *u > now) {
+            bail!(ddg_blocked(until - now));
+        }
+        self.blocked_until = None;
+        let at = self.last_sent.map_or(now, |last| (last + DDG_SPACING).max(now));
+        self.last_sent = Some(at);
+        Ok(at - now)
+    }
+
+    fn blocked(&mut self, now: std::time::Instant) -> anyhow::Error {
+        self.blocked_until = Some(now + DDG_PAUSE);
+        anyhow::anyhow!(ddg_blocked(DDG_PAUSE))
+    }
+}
+
 /// DuckDuckGo's temporary block, explained for the user (and the model, which passes it on).
-const DDG_BLOCKED: &str = "DuckDuckGo temporarily blocked searches from this connection (this happens after many \
-searches in a short time). Nothing was sent to any other search engine. Try again in a few minutes, or choose \
-another search provider in Settings";
+fn ddg_blocked(left: Duration) -> String {
+    let minutes = left.as_secs().div_ceil(60).max(1);
+    format!(
+        "DuckDuckGo temporarily blocked searches from this connection (this happens after many searches in a short \
+         time). Lychnos will not ask it again for about {minutes} minute{}, so the block can clear; nothing was sent to \
+         any other search engine. To search right now, choose another search provider in Settings",
+        if minutes == 1 { "" } else { "s" }
+    )
+}
 
 async fn duckduckgo(http: &reqwest::Client, query: &str) -> Result<Vec<SearchResult>> {
+    let wait = DDG.lock().unwrap().next(std::time::Instant::now())?;
+    tokio::time::sleep(wait).await;
     let resp = http
         .post("https://html.duckduckgo.com/html/")
         .header("User-Agent", BROWSER_UA)
@@ -174,7 +216,7 @@ async fn duckduckgo(http: &reqwest::Client, query: &str) -> Result<Vec<SearchRes
         .context("cannot reach DuckDuckGo")?;
     let resp = no_redirect(resp, "DuckDuckGo")?;
     if matches!(resp.status().as_u16(), 403 | 418 | 429) {
-        bail!(DDG_BLOCKED);
+        return Err(DDG.lock().unwrap().blocked(std::time::Instant::now()));
     }
     let html = resp.error_for_status().context("DuckDuckGo refused the search")?.text().await?;
 
@@ -200,7 +242,7 @@ async fn duckduckgo(http: &reqwest::Client, query: &str) -> Result<Vec<SearchRes
         })
         .collect();
     if results.is_empty() && html.contains("anomaly") {
-        bail!(DDG_BLOCKED);
+        return Err(DDG.lock().unwrap().blocked(std::time::Instant::now()));
     }
     Ok(results)
 }
@@ -573,6 +615,24 @@ mod tests {
         let (title, text) = read_page(&results[0].url).await.unwrap();
         println!("PAGE: {title} ({} chars)\n{}", text.len(), text.chars().take(400).collect::<String>());
         assert!(text.len() > 200);
+    }
+
+    #[test]
+    fn duckduckgo_is_paced_and_left_alone_while_it_blocks() {
+        let t0 = std::time::Instant::now();
+        let mut p = Pacing::default();
+        // Searches started together go out one after another, 2.5 s apart; a later one goes at once.
+        assert_eq!(p.next(t0).unwrap(), Duration::ZERO);
+        assert_eq!(p.next(t0).unwrap(), DDG_SPACING);
+        assert_eq!(p.next(t0 + Duration::from_secs(1)).unwrap(), DDG_SPACING * 2 - Duration::from_secs(1));
+        assert_eq!(p.next(t0 + Duration::from_secs(60)).unwrap(), Duration::ZERO);
+        // After a block nothing is sent for five minutes, and the message says how long is left.
+        let t1 = t0 + Duration::from_secs(100);
+        assert!(p.blocked(t1).to_string().contains("about 5 minutes"));
+        let e = p.next(t1 + Duration::from_secs(4 * 60 + 10)).unwrap_err().to_string();
+        assert!(e.contains("about 1 minute,") && e.contains("nothing was sent to any other search engine"), "{e}");
+        assert!(p.next(t1 + DDG_PAUSE - Duration::from_secs(1)).is_err());
+        assert_eq!(p.next(t1 + DDG_PAUSE + Duration::from_secs(1)).unwrap(), Duration::ZERO);
     }
 
     #[test]

@@ -29,6 +29,54 @@ because it records the design and security decisions behind each feature. Newest
 - **Wording:** "The AI is stopped" is now "No model currently running" (top bar and the card over the message
   box; button "Start the model"). In Setup, the third step "Ready to chat" is green once an engine and a model
   are installed, and says whether a model is running (before, it stayed "to do" whenever the model was stopped).
+- **Import a model file from this PC** (Setup → Models → "Add a model file from this PC"): a `.gguf` file chosen
+  in a Windows dialog shown by the backend is copied into the data folder, checked to be a model the engine can
+  describe, fingerprinted (so Verify works) and added to the list as "Added by you". A model split into several
+  files is joined into one with `llama-gguf-split`, which ships with the chat engine (run with the engines' env
+  scrub, no window, cancellable). Tested: unit tests for names/IDs/parts, and the tool splitting and re-joining
+  an 18.5 GB model; the dialog flow itself was not driven in the app.
+- **Excel (.xlsx) and PowerPoint (.pptx) attachments**, read by the same sandboxed helper as PDF and Word, with
+  no new dependency: sheets as tab-separated rows (formula results, dates written as dates, numbers as Excel
+  shows them), slides as text. Tested with files saved by Excel and PowerPoint themselves, also through the
+  sandboxed helper.
+- **DuckDuckGo blocks:** searches are spaced 2.5 s apart, and after a block Lychnos sends it nothing for five
+  minutes and says how long is left; the model is told not to search again in that answer. Still no fallback to
+  another provider.
+- **Found while testing:** on a PC with security software that redirects some connections, the sandboxed helper
+  could connect to three public DNS services on port 443, and nothing else. Specific to such PCs; tracked in the
+  roadmap's security follow-ups. Not caused by these changes (the sandbox code is unchanged since 0.1.1). The
+  developer probe (`probe`, test builds only) now also writes which addresses connect.
+- **From the review of these changes** (one independent reviewer, 2026-12-09; no high finding, two medium, both
+  in the import and fixed): a model imported from a file can no longer reach the download path (it has no
+  repository, so "Download" could have asked Hugging Face for an empty repository name; now refused in the
+  backend and not offered in Setup); the joining tool is tied to Lychnos's lifetime like the engines. Low ones
+  fixed: the data folder can't be switched during an import; the Excel reader stops at its output limit inside a
+  sheet, keeps Excel's own limits per cell and per row, shows dates before March 1900 correctly, leaves
+  durations (`[h]:mm`) and very small numbers as stored, and says when a sheet or slide could not be read.
+  Left: failures of the joining tool all get the same message (its own error text is not captured); sheet names
+  and slide order follow file numbering, which matches files saved by Office.
+- **Smaller:** unfinished imports (`local-….gguf.part`) are removed at start; experimental engine builds are
+  hidden until "Show advanced options" is clicked under "Other builds".
+- **A second model that edits images:** FLUX.2 [klein] 4B (smaller), the same model in a 2.5 GB file (Q4_0, from
+  the same pinned repository, Apache-2.0) instead of 4.3 GB. It needs less memory, so a 16 GB PC without a
+  graphics card gets a model recommended for editing (before: none). Tried in the real app (create 63 s, edit 129 s at 1024×1024 on built-in
+  graphics): the engine peaked at 12.8 GB while editing, under the 15.5 GB it is rated with. The figures for the
+  small picture size are estimated from the file-size difference, not measured. Quality order for recommendations: Z-Image Turbo, FLUX.2 klein, its smaller file,
+  Stable Diffusion 1.5.
+- **More small fixes:** the "can't see images" message is said once per set of attached pictures, not again on
+  every chat switch; files attached while an image was being prepared are kept when that image fails to start;
+  work folders left by an image cut short are removed before the next image, not only at the next start; the
+  ✏️ Edit button also shows with keyboard focus and on touch screens; the Switch / Keep question takes keyboard
+  focus and gives it back to the message box.
+- **Not changed, by design:** the same model can get a different demand rating on built-in graphics than on a
+  graphics card of its own, because built-in graphics uses the PC's normal memory. The rule that is tested is
+  that a better PC is never rated worse.
+- **Dropped:** the installer test on a clean PC (no such PC available).
+- **Four small fixes left over from the reviews:** Enter in the message box no longer stops an answer that is
+  being written (only the Stop button does); the ↓ button sits at the bottom of the conversation itself, so it
+  can't cover the message box, attached files or a question below it; when the image model in use is deleted, the
+  one that takes over is the best one this PC runs (`images::best_installed`), not just the best; the context
+  sizes shown in Settings (and Auto) count the vision add-on's memory, as the check at start does.
 - **"Use as message"** next to Copy on code blocks in answers: puts the block's text in the message box (after
   what is already there) without sending. Decided against sending in one click: what the AI writes can be shaped
   by a web page it read, and it must only become a message when the user sends it, as with copy and paste.
